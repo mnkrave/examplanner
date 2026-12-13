@@ -1,0 +1,11 @@
+.git
+.gitignore
+.env
+.env.*
+node_modules
+.next
+out
+coverage
+*.log
+.DS_Store
+check_db.js

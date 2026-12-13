@@ -2,9 +2,9 @@
 
 import React, { useState, useTransition, useEffect } from "react";
 import { 
-  ArrowLeft, Upload, Trash2, Sparkles, Loader2, AlertCircle, 
+  ArrowLeft, Upload, FolderUp, Trash2, Sparkles, Loader2, AlertCircle, 
   CheckCircle2, FileText, BookOpen, Layers, ClipboardList, HelpCircle,
-  ChevronDown, ChevronUp, ExternalLink
+  ChevronDown, ChevronUp, ExternalLink, X
 } from "lucide-react";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
@@ -78,6 +78,14 @@ interface Source {
   page?: number | null;
 }
 
+const buildSafeFileLink = (fileId: string, pageNum?: number | null): string => {
+  let link = `/api/files/${encodeURIComponent(fileId)}`;
+  if (typeof pageNum === "number" && Number.isInteger(pageNum) && pageNum > 0) {
+    link += `#page=${pageNum}`;
+  }
+  return link;
+};
+
 const getLinkForType = (
   sources: Source[],
   targetType: "SLIDES" | "EXERCISES" | "EXAMS",
@@ -87,63 +95,38 @@ const getLinkForType = (
   const matchingSources = sources.filter((s) => s.fileType === targetType);
   if (matchingSources.length === 0) return null;
 
-  // 1. If only one matching source, construct the link
-  if (matchingSources.length === 1) {
-    let link = `/api/files/${matchingSources[0].fileId}`;
-    let pageNum = matchingSources[0].page;
-    
-    // Check if details contains a specific page hint (e.g., S. 77, Seite 81, page 12)
+  const extractPage = (fallbackPage?: number | null): number | null => {
+    let pageNum = fallbackPage ?? null;
     if (detailsText) {
       const pageRegex = /(?:S\.|Seite|Folie|page|Folien)\s*(\d+)/i;
       const match = detailsText.match(pageRegex);
       if (match && match[1]) {
-        pageNum = parseInt(match[1], 10);
+        const parsed = parseInt(match[1], 10);
+        if (Number.isInteger(parsed) && parsed > 0) {
+          pageNum = parsed;
+        }
       }
     }
-    
-    if (pageNum) {
-      link += `#page=${pageNum}`;
-    }
-    return link;
+    return pageNum;
+  };
+
+  // 1. If only one matching source, construct the link
+  if (matchingSources.length === 1) {
+    return buildSafeFileLink(matchingSources[0].fileId, extractPage(matchingSources[0].page));
   }
 
   // 2. If multiple sources, try to match by filename or details
   if (detailsText) {
     for (const source of matchingSources) {
       const cleanFileName = source.fileName.replace(/\.[^/.]+$/, ""); // remove extension
-      // Match if the details contains the filename (e.g. "Exercise 8" or "Klausur WS23")
       if (detailsText.toLowerCase().includes(cleanFileName.toLowerCase())) {
-        let link = `/api/files/${source.fileId}`;
-        let pageNum = source.page;
-        
-        const pageRegex = /(?:S\.|Seite|Folie|page|Folien)\s*(\d+)/i;
-        const match = detailsText.match(pageRegex);
-        if (match && match[1]) {
-          pageNum = parseInt(match[1], 10);
-        }
-        
-        if (pageNum) {
-          link += `#page=${pageNum}`;
-        }
-        return link;
+        return buildSafeFileLink(source.fileId, extractPage(source.page));
       }
     }
   }
 
   // Fallback to the first matching source
-  let link = `/api/files/${matchingSources[0].fileId}`;
-  let pageNum = matchingSources[0].page;
-  if (detailsText) {
-    const pageRegex = /(?:S\.|Seite|Folie|page|Folien)\s*(\d+)/i;
-    const match = detailsText.match(pageRegex);
-    if (match && match[1]) {
-      pageNum = parseInt(match[1], 10);
-    }
-  }
-  if (pageNum) {
-    link += `#page=${pageNum}`;
-  }
-  return link;
+  return buildSafeFileLink(matchingSources[0].fileId, extractPage(matchingSources[0].page));
 };
 
 interface SubjectDetailProps {
@@ -158,11 +141,180 @@ interface SubjectDetailProps {
   };
 }
 
+type FileCategory = "SLIDES" | "EXERCISES" | "EXAMS";
+
+interface UploadCandidate {
+  file: File;
+  displayName: string;
+}
+
+interface UploadProgressState {
+  type: FileCategory;
+  completed: number;
+  total: number;
+  currentName: string;
+}
+
+interface UploadFeedback {
+  kind: "success" | "warning" | "error";
+  message: string;
+}
+
+interface WebkitFileSystemEntry {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  fullPath: string;
+}
+
+interface WebkitFileSystemFileEntry extends WebkitFileSystemEntry {
+  file: (
+    successCallback: (file: File) => void,
+    errorCallback?: (err: DOMException) => void
+  ) => void;
+}
+
+interface WebkitFileSystemDirectoryReader {
+  readEntries: (
+    successCallback: (entries: WebkitFileSystemEntry[]) => void,
+    errorCallback?: (err: DOMException) => void
+  ) => void;
+}
+
+interface WebkitFileSystemDirectoryEntry extends WebkitFileSystemEntry {
+  createReader: () => WebkitFileSystemDirectoryReader;
+}
+
+const MAX_UPLOAD_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_FILES_PER_UPLOAD = 100;
+const MAX_FOLDER_DEPTH = 10;
+const UPLOAD_CONCURRENCY = 3;
+const SUPPORTED_EXTENSIONS = [".pdf", ".txt", ".md"];
+const CATEGORY_LABELS: Record<FileCategory, string> = {
+  SLIDES: "Vorlesungsfolien",
+  EXERCISES: "Übungsaufgaben",
+  EXAMS: "Altklausuren",
+};
+
+const isIgnoredSystemEntry = (name: string, relativePath?: string): boolean => {
+  const lower = name.toLowerCase();
+  if (lower === ".ds_store" || lower === "thumbs.db" || lower === "desktop.ini" || name.startsWith("._")) {
+    return true;
+  }
+  const pathToCheck = relativePath || name;
+  const segments = pathToCheck.split("/").filter(Boolean);
+  return segments.some((seg) => seg.startsWith(".") || seg === "__MACOSX");
+};
+
+const isSupportedDocumentName = (name: string): boolean => {
+  const lower = name.toLowerCase();
+  return SUPPORTED_EXTENSIONS.some((ext) => lower.endsWith(ext));
+};
+
+const buildDisplayName = (fileName: string, relativePath: string | undefined, stripRootFolder: boolean): string => {
+  if (!relativePath) return fileName;
+  const segments = relativePath.split("/").filter(Boolean);
+  if (segments.length <= 1) return fileName;
+  const relevantSegments = stripRootFolder ? segments.slice(1) : segments;
+  if (relevantSegments.length <= 1) {
+    return relevantSegments[0] || fileName;
+  }
+  return relevantSegments.join(" - ");
+};
+
+const readAllDirectoryEntries = (
+  directoryEntry: WebkitFileSystemDirectoryEntry
+): Promise<WebkitFileSystemEntry[]> => {
+  return new Promise((resolve, reject) => {
+    const reader = directoryEntry.createReader();
+    const allEntries: WebkitFileSystemEntry[] = [];
+
+    const readBatch = () => {
+      reader.readEntries(
+        (batch) => {
+          if (batch.length === 0) {
+            resolve(allEntries);
+          } else {
+            allEntries.push(...batch);
+            readBatch();
+          }
+        },
+        (err) => reject(err)
+      );
+    };
+
+    readBatch();
+  });
+};
+
+const collectFilesFromEntry = async (
+  entry: WebkitFileSystemEntry,
+  stripRootFolder: boolean,
+  depth = 0,
+  collected: UploadCandidate[] = []
+): Promise<UploadCandidate[]> => {
+  if (depth > MAX_FOLDER_DEPTH || collected.length >= MAX_FILES_PER_UPLOAD * 3) {
+    return collected;
+  }
+
+  const relativePath = entry.fullPath.replace(/^\/+/, "");
+  if (isIgnoredSystemEntry(entry.name, relativePath)) {
+    return collected;
+  }
+
+  if (entry.isFile) {
+    const fileEntry = entry as WebkitFileSystemFileEntry;
+    const file = await new Promise<File>((resolve, reject) => {
+      fileEntry.file(resolve, reject);
+    });
+    collected.push({
+      file,
+      displayName: buildDisplayName(file.name, relativePath, stripRootFolder),
+    });
+  } else if (entry.isDirectory) {
+    const dirEntry = entry as WebkitFileSystemDirectoryEntry;
+    const children = await readAllDirectoryEntries(dirEntry);
+    for (const child of children) {
+      await collectFilesFromEntry(child, stripRootFolder, depth + 1, collected);
+    }
+  }
+
+  return collected;
+};
+
+const extractCandidatesFromDataTransfer = async (dataTransfer: DataTransfer): Promise<UploadCandidate[]> => {
+  const items = Array.from(dataTransfer.items || []);
+  const entries = items
+    .map((item) => {
+      const webkitGetter = (item as DataTransferItem & { webkitGetAsEntry?: () => WebkitFileSystemEntry | null }).webkitGetAsEntry;
+      return webkitGetter ? webkitGetter.call(item) : null;
+    })
+    .filter((entry): entry is WebkitFileSystemEntry => entry !== null);
+
+  if (entries.length > 0) {
+    const directoryCount = entries.filter((e) => e.isDirectory).length;
+    const stripRootFolder = entries.length === 1 && directoryCount === 1;
+    const candidates: UploadCandidate[] = [];
+    for (const entry of entries) {
+      await collectFilesFromEntry(entry, stripRootFolder, 0, candidates);
+    }
+    return candidates;
+  }
+
+  return Array.from(dataTransfer.files || []).map((file) => ({
+    file,
+    displayName: file.name,
+  }));
+};
+
 export default function SubjectDetail({ subject: initialSubject }: SubjectDetailProps) {
   const { data: session } = useSession();
   const [subject, setSubject] = useState(initialSubject);
   const [activeTab, setActiveTab] = useState<"checklist" | "files" | "todo">("checklist");
-  const [uploadingType, setUploadingType] = useState<"SLIDES" | "EXERCISES" | "EXAMS" | null>(null);
+  const [uploadingType, setUploadingType] = useState<FileCategory | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const [uploadFeedback, setUploadFeedback] = useState<UploadFeedback | null>(null);
+  const [dragOverType, setDragOverType] = useState<FileCategory | null>(null);
   const [deletingFileId, setDeletingFileId] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisStep, setAnalysisStep] = useState(0); // 0: Idle, 1: Slides, 2: Exercises, 3: Exams, 4: Synthesizer
@@ -267,66 +419,248 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
     };
   }).filter(t => t.hasTodo);
 
-  // Handle file upload
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, type: "SLIDES" | "EXERCISES" | "EXAMS") => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  // Upload multiple files (from multi-file picker, folder picker, or drag & drop)
+  const uploadFileCandidates = async (candidates: UploadCandidate[], type: FileCategory) => {
+    if (candidates.length === 0) return;
 
-    // Check file size (limit to 15MB)
-    if (file.size > 15 * 1024 * 1024) {
-      alert("Die Datei ist zu groß. Die maximale Größe ist 15MB.");
+    const validCandidates: UploadCandidate[] = [];
+    let unsupportedCount = 0;
+    let oversizedCount = 0;
+    let emptyCount = 0;
+
+    for (const candidate of candidates) {
+      const relativePath = (candidate.file as File & { webkitRelativePath?: string }).webkitRelativePath;
+      if (isIgnoredSystemEntry(candidate.file.name, relativePath)) {
+        continue;
+      }
+      if (!isSupportedDocumentName(candidate.file.name)) {
+        unsupportedCount++;
+        continue;
+      }
+      if (candidate.file.size === 0) {
+        emptyCount++;
+        continue;
+      }
+      if (candidate.file.size > MAX_UPLOAD_SIZE_BYTES) {
+        oversizedCount++;
+        continue;
+      }
+      validCandidates.push(candidate);
+    }
+
+    let truncatedCount = 0;
+    let queue = validCandidates;
+    if (queue.length > MAX_FILES_PER_UPLOAD) {
+      truncatedCount = queue.length - MAX_FILES_PER_UPLOAD;
+      queue = queue.slice(0, MAX_FILES_PER_UPLOAD);
+    }
+
+    const skipNotes: string[] = [];
+    if (unsupportedCount > 0) {
+      skipNotes.push(`${unsupportedCount} nicht unterstützt (nur PDF, TXT, MD)`);
+    }
+    if (oversizedCount > 0) {
+      skipNotes.push(`${oversizedCount} zu groß (> 15 MB)`);
+    }
+    if (emptyCount > 0) {
+      skipNotes.push(`${emptyCount} leer`);
+    }
+    if (truncatedCount > 0) {
+      skipNotes.push(`${truncatedCount} über dem Limit von ${MAX_FILES_PER_UPLOAD} Dateien pro Upload`);
+    }
+
+    if (queue.length === 0) {
+      setUploadFeedback({
+        kind: "error",
+        message:
+          skipNotes.length > 0
+            ? `Keine gültigen Dokumente gefunden (${skipNotes.join(", ")}).`
+            : "Keine unterstützten Dateien (PDF, TXT, MD) im ausgewählten Ordner gefunden.",
+      });
       return;
     }
 
     setUploadingType(type);
     setError(null);
+    setUploadFeedback(null);
+    setUploadProgress({
+      type,
+      completed: 0,
+      total: queue.length,
+      currentName: queue[0].displayName,
+    });
+
+    let completedCount = 0;
+    let uploadedCount = 0;
+    const failedNames: string[] = [];
+    let nextIndex = 0;
+
+    const worker = async () => {
+      while (nextIndex < queue.length) {
+        const currentIndex = nextIndex++;
+        const item = queue[currentIndex];
+        setUploadProgress({
+          type,
+          completed: completedCount,
+          total: queue.length,
+          currentName: item.displayName,
+        });
+
+        try {
+          const formData = new FormData();
+          formData.append("subjectId", subject.id);
+          formData.append("type", type);
+          formData.append("file", item.file);
+          formData.append("displayName", item.displayName);
+
+          const newFile = await uploadFile(formData);
+          uploadedCount++;
+          setSubject((prev) => ({
+            ...prev,
+            files: [
+              {
+                id: newFile.id,
+                name: newFile.name,
+                type: newFile.type,
+                mimeType: newFile.mimeType,
+                createdAt: newFile.createdAt,
+              },
+              ...prev.files,
+            ],
+          }));
+        } catch (err) {
+          console.error(`Failed to upload ${item.displayName}:`, err);
+          failedNames.push(item.displayName);
+        } finally {
+          completedCount++;
+          setUploadProgress({
+            type,
+            completed: completedCount,
+            total: queue.length,
+            currentName: item.displayName,
+          });
+        }
+      }
+    };
 
     try {
-      const formData = new FormData();
-      formData.append("subjectId", subject.id);
-      formData.append("type", type);
-      formData.append("file", file);
+      const workerCount = Math.min(UPLOAD_CONCURRENCY, queue.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-      const newFile = await uploadFile(formData);
+      const issues: string[] = [...skipNotes];
+      if (failedNames.length > 0) {
+        const preview = failedNames.slice(0, 3).join(", ");
+        const more = failedNames.length > 3 ? ` (+${failedNames.length - 3} weitere)` : "";
+        issues.push(`${failedNames.length} fehlgeschlagen: ${preview}${more}`);
+      }
 
-      // Update local state
-      setSubject((prev) => ({
-        ...prev,
-        files: [
-          {
-            id: newFile.id,
-            name: newFile.name,
-            type: newFile.type,
-            mimeType: newFile.mimeType,
-            createdAt: newFile.createdAt
-          },
-          ...prev.files
-        ]
-      }));
-    } catch (err: any) {
-      setError(err.message || "Fehler beim Hochladen der Datei");
+      if (uploadedCount === 0) {
+        setUploadFeedback({
+          kind: "error",
+          message: `Upload fehlgeschlagen (${issues.join("; ")}).`,
+        });
+      } else if (issues.length > 0) {
+        setUploadFeedback({
+          kind: "warning",
+          message: `${uploadedCount} ${uploadedCount === 1 ? "Datei" : "Dateien"} unter ${CATEGORY_LABELS[type]} hochgeladen. Hinweise: ${issues.join("; ")}.`,
+        });
+      } else {
+        setUploadFeedback({
+          kind: "success",
+          message: `${uploadedCount} ${uploadedCount === 1 ? "Datei" : "Dateien"} erfolgreich unter ${CATEGORY_LABELS[type]} hochgeladen.`,
+        });
+      }
     } finally {
       setUploadingType(null);
-      e.target.value = ""; // reset input
+      setUploadProgress(null);
     }
   };
 
-  // Handle file picker from Google Drive
-  const handleGoogleDrivePicker = async (type: "SLIDES" | "EXERCISES" | "EXAMS") => {
+  // Handle multi-file or folder input selection
+  const handleFileUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    type: FileCategory,
+    isFolderSelection = false
+  ) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+
+    const candidates: UploadCandidate[] = Array.from(fileList).map((file) => {
+      const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath;
+      return {
+        file,
+        displayName: isFolderSelection
+          ? buildDisplayName(file.name, relativePath, true)
+          : file.name,
+      };
+    });
+
+    // Reset input immediately so selecting the same files/folder again triggers onChange
+    e.target.value = "";
+    await uploadFileCandidates(candidates, type);
+  };
+
+  // Handle Drag & Drop of files and entire folders onto a category card
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>, type: FileCategory) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (uploadingType !== null) return;
+    e.dataTransfer.dropEffect = "copy";
+    if (dragOverType !== type) {
+      setDragOverType(type);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>, type: FileCategory) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    if (dragOverType === type) {
+      setDragOverType(null);
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>, type: FileCategory) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverType(null);
+    if (uploadingType !== null) return;
+
+    try {
+      const candidates = await extractCandidatesFromDataTransfer(e.dataTransfer);
+      await uploadFileCandidates(candidates, type);
+    } catch (err) {
+      console.error("Drop processing failed:", err);
+      setUploadFeedback({
+        kind: "error",
+        message: "Fehler beim Lesen der abgelegten Dateien oder Ordner.",
+      });
+    }
+  };
+
+  // Handle file picker from Google Drive (supports multi-select)
+  const handleGoogleDrivePicker = async (type: FileCategory) => {
     const accessToken = (session as any)?.accessToken;
     if (!accessToken) {
-      alert("Bitte melde dich mit Google an, um direkt aus Google Drive hochzuladen.");
+      setUploadFeedback({
+        kind: "error",
+        message: "Bitte melde dich mit Google an, um direkt aus Google Drive hochzuladen.",
+      });
       return;
     }
 
     const developerKey = process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
     if (!developerKey) {
-      alert("Google API-Key (NEXT_PUBLIC_GOOGLE_API_KEY) fehlt in den Umgebungsvariablen. Bitte hinterlege den Schlüssel.");
+      setUploadFeedback({
+        kind: "error",
+        message: "Google API-Key (NEXT_PUBLIC_GOOGLE_API_KEY) fehlt in den Umgebungsvariablen.",
+      });
       return;
     }
 
     setUploadingType(type);
     setError(null);
+    setUploadFeedback(null);
 
     try {
       // Load the Google API loader script
@@ -349,44 +683,98 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
       view.setIncludeFolders(true);
       view.setSelectFolderEnabled(false);
       view.setParent('root');
-      view.setMimeTypes("application/pdf,text/plain");
+      view.setMimeTypes("application/pdf,text/plain,text/markdown");
 
       // @ts-ignore
       const picker = new google.picker.PickerBuilder()
         .addView(view)
+        // @ts-expect-error Google Picker global is loaded dynamically
+        .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
         .setOAuthToken(accessToken)
         .setDeveloperKey(developerKey)
         .setCallback(async (data: any) => {
           // @ts-ignore
           if (data.action === google.picker.Action.PICKED) {
-            const doc = data.docs[0];
-            const fileId = doc.id;
-            const fileName = doc.name;
-            const mimeType = doc.mimeType;
+            const docs = Array.isArray(data.docs) ? data.docs : [];
+            if (docs.length === 0) {
+              setUploadingType(null);
+              return;
+            }
 
             setUploadingType(type);
+            setUploadProgress({
+              type,
+              completed: 0,
+              total: docs.length,
+              currentName: docs[0].name || "Google Drive Datei",
+            });
+
+            let completedCount = 0;
+            let uploadedCount = 0;
+            const failedNames: string[] = [];
+
             try {
-              const result = await uploadFileFromDrive(subject.id, fileId, fileName, mimeType, type);
-              setSubject((prev) => ({
-                ...prev,
-                files: [
-                  {
-                    id: result.id,
-                    name: result.name,
-                    type: result.type,
-                    mimeType: result.mimeType,
-                    createdAt: result.createdAt
-                  },
-                  ...prev.files
-                ]
-              }));
-            } catch (err: any) {
-              alert(err.message || "Fehler beim Laden aus Google Drive");
+              for (const doc of docs) {
+                const fileName = doc.name || "Drive-Dokument";
+                setUploadProgress({
+                  type,
+                  completed: completedCount,
+                  total: docs.length,
+                  currentName: fileName,
+                });
+                try {
+                  const result = await uploadFileFromDrive(subject.id, doc.id, fileName, doc.mimeType, type);
+                  uploadedCount++;
+                  setSubject((prev) => ({
+                    ...prev,
+                    files: [
+                      {
+                        id: result.id,
+                        name: result.name,
+                        type: result.type,
+                        mimeType: result.mimeType,
+                        createdAt: result.createdAt
+                      },
+                      ...prev.files
+                    ]
+                  }));
+                } catch (err) {
+                  console.error(`Drive upload failed for ${fileName}:`, err);
+                  failedNames.push(fileName);
+                } finally {
+                  completedCount++;
+                  setUploadProgress({
+                    type,
+                    completed: completedCount,
+                    total: docs.length,
+                    currentName: fileName,
+                  });
+                }
+              }
+
+              if (failedNames.length > 0 && uploadedCount > 0) {
+                setUploadFeedback({
+                  kind: "warning",
+                  message: `${uploadedCount} Drive-${uploadedCount === 1 ? "Datei" : "Dateien"} hochgeladen, ${failedNames.length} fehlgeschlagen (${failedNames.slice(0, 3).join(", ")}).`,
+                });
+              } else if (uploadedCount > 0) {
+                setUploadFeedback({
+                  kind: "success",
+                  message: `${uploadedCount} Drive-${uploadedCount === 1 ? "Datei" : "Dateien"} erfolgreich unter ${CATEGORY_LABELS[type]} hochgeladen.`,
+                });
+              } else {
+                setUploadFeedback({
+                  kind: "error",
+                  message: "Download aus Google Drive fehlgeschlagen.",
+                });
+              }
             } finally {
               setUploadingType(null);
+              setUploadProgress(null);
             }
           } else if (data.action === "cancel") {
             setUploadingType(null);
+            setUploadProgress(null);
           }
         })
         .build();
@@ -394,8 +782,12 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
       picker.setVisible(true);
     } catch (err: any) {
       console.error("Picker error:", err);
-      alert(err.message || "Fehler beim Starten des Google Drive Pickers.");
+      setUploadFeedback({
+        kind: "error",
+        message: err.message || "Fehler beim Starten des Google Drive Pickers.",
+      });
       setUploadingType(null);
+      setUploadProgress(null);
     }
   };
 
@@ -1258,92 +1650,209 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
 
       {/* FILES TAB */}
       {activeTab === "files" && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-          {/* Loop over file types to create upload panels */}
-          {(["SLIDES", "EXERCISES", "EXAMS"] as const).map((fileType) => {
-            const label = fileType === "SLIDES" ? "Vorlesungsfolien" : fileType === "EXERCISES" ? "Übungsaufgaben" : "Altklausuren";
-            const files = fileType === "SLIDES" ? slidesFiles : fileType === "EXERCISES" ? exercisesFiles : examsFiles;
-            const inputId = `file-input-${fileType}`;
+        <div className="space-y-6">
+          {uploadFeedback && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`flex items-center justify-between gap-3 p-4 rounded-xl border text-sm ${
+                uploadFeedback.kind === "success"
+                  ? "text-emerald-300 bg-emerald-500/10 border-emerald-500/20"
+                  : uploadFeedback.kind === "warning"
+                  ? "text-amber-300 bg-amber-500/10 border-amber-500/20"
+                  : "text-rose-400 bg-rose-500/10 border-rose-500/20"
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                {uploadFeedback.kind === "success" ? (
+                  <CheckCircle2 size={18} className="shrink-0" />
+                ) : (
+                  <AlertCircle size={18} className="shrink-0" />
+                )}
+                <p className="leading-snug">{uploadFeedback.message}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUploadFeedback(null)}
+                className="p-1 rounded-lg hover:bg-white/5 transition-colors shrink-0 cursor-pointer"
+                aria-label="Meldung schließen"
+              >
+                <X size={16} />
+              </button>
+            </div>
+          )}
 
-            return (
-              <div key={fileType} className="glass-card rounded-2xl p-6 flex flex-col justify-between">
-                <div>
-                  <h3 className="text-lg font-bold text-slate-200 mb-2">{label}</h3>
-                  <p className="text-sm text-slate-500 mb-6">Upload PDFs, Skripte oder Textdokumente.</p>
-                  
-                  {/* File List */}
-                  {files.length === 0 ? (
-                    <div className="text-center py-8 bg-slate-950/30 rounded-xl border border-dashed border-slate-900 mb-6">
-                      <FileText className="mx-auto text-slate-600 mb-2" size={24} />
-                      <span className="text-xs text-slate-500">Keine Dateien hochgeladen</span>
-                    </div>
-                  ) : (
-                    <div className="space-y-2 mb-6 max-h-[220px] overflow-y-auto pr-1">
-                      {files.map((file) => (
-                        <div
-                          key={file.id}
-                          className="flex items-center justify-between p-2.5 bg-slate-950/50 border border-slate-900 rounded-lg text-sm"
-                        >
-                          <div className="flex items-center gap-2 overflow-hidden mr-2">
-                            <FileText size={16} className="text-blue-500/70 shrink-0" />
-                            <span className="text-slate-300 truncate" title={file.name}>
-                              {file.name}
-                            </span>
-                          </div>
-                          <button
-                            onClick={() => handleDeleteFile(file.id, file.name)}
-                            disabled={deletingFileId === file.id}
-                            className="text-slate-600 hover:text-rose-400 p-1 hover:bg-slate-900 rounded transition-colors shrink-0"
-                            title="Datei löschen"
-                          >
-                            {deletingFileId === file.id ? (
-                              <Loader2 size={14} className="animate-spin text-rose-400" />
-                            ) : (
-                              <Trash2 size={14} />
-                            )}
-                          </button>
-                        </div>
-                      ))}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+            {/* Loop over file types to create upload panels */}
+            {(["SLIDES", "EXERCISES", "EXAMS"] as const).map((fileType) => {
+              const label = CATEGORY_LABELS[fileType];
+              const files = fileType === "SLIDES" ? slidesFiles : fileType === "EXERCISES" ? exercisesFiles : examsFiles;
+              const fileInputId = `file-input-${fileType}`;
+              const folderInputId = `folder-input-${fileType}`;
+              const isUploadingThis = uploadingType === fileType;
+              const isAnyUploading = uploadingType !== null;
+              const isDragOver = dragOverType === fileType;
+              const activeProgress = uploadProgress?.type === fileType ? uploadProgress : null;
+
+              return (
+                <div
+                  key={fileType}
+                  onDragOver={(e) => handleDragOver(e, fileType)}
+                  onDragLeave={(e) => handleDragLeave(e, fileType)}
+                  onDrop={(e) => handleDrop(e, fileType)}
+                  className={`glass-card rounded-2xl p-6 flex flex-col justify-between relative transition-all ${
+                    isDragOver
+                      ? "!border-blue-500 ring-2 ring-blue-500/30 bg-blue-950/20"
+                      : ""
+                  }`}
+                >
+                  {isDragOver && (
+                    <div className="pointer-events-none absolute inset-2 z-10 rounded-xl border-2 border-dashed border-blue-400/80 bg-slate-950/85 backdrop-blur-xs flex flex-col items-center justify-center gap-2 text-center p-4">
+                      <FolderUp size={32} className="text-blue-400" />
+                      <span className="text-sm font-semibold text-blue-200">
+                        Dateien oder Ordner hier ablegen
+                      </span>
+                      <span className="text-xs text-slate-400">
+                        PDF, TXT oder MD (auch Unterordner)
+                      </span>
                     </div>
                   )}
-                </div>
 
-                {/* Upload Buttons */}
-                <div className="flex flex-col gap-2">
-                  <input
-                    type="file"
-                    id={inputId}
-                    onChange={(e) => handleFileUpload(e, fileType)}
-                    className="hidden"
-                    disabled={uploadingType !== null}
-                    accept=".pdf,.txt,.md"
-                  />
-                  <div className="flex gap-2">
-                    <label
-                      htmlFor={inputId}
-                      className="flex-1 flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-slate-850 border border-slate-800 hover:border-slate-750 text-slate-300 font-semibold py-3 rounded-xl cursor-pointer transition-all duration-300 shadow-[0_4px_12px_rgba(0,0,0,0.1)] hover:-translate-y-0.5 text-xs text-center"
-                    >
-                      {uploadingType === fileType ? (
-                        <>
-                          <Loader2 size={13} className="animate-spin text-blue-500" />
-                          Lade...
-                        </>
-                      ) : (
-                        <>
-                          <Upload size={13} />
-                          Hochladen
-                        </>
-                      )}
-                    </label>
+                  <div>
+                    <h3 className="text-lg font-bold text-slate-200 mb-2">{label}</h3>
+                    <p className="text-sm text-slate-500 mb-6">
+                      Upload mehrere PDFs, Skripte, Textdokumente oder ganze Ordner (auch per Drag &amp; Drop).
+                    </p>
+                    
+                    {/* File List */}
+                    {files.length === 0 ? (
+                      <div className="text-center py-8 bg-slate-950/30 rounded-xl border border-dashed border-slate-900 mb-6 px-4">
+                        <FileText className="mx-auto text-slate-600 mb-2" size={24} />
+                        <span className="text-xs text-slate-500 block">Keine Dateien hochgeladen</span>
+                        <span className="text-[11px] text-slate-600 mt-1 block">
+                          Dateien oder Ordner hierher ziehen
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="space-y-2 mb-6 max-h-[220px] overflow-y-auto pr-1">
+                        {files.map((file) => (
+                          <div
+                            key={file.id}
+                            className="flex items-center justify-between p-2.5 bg-slate-950/50 border border-slate-900 rounded-lg text-sm"
+                          >
+                            <div className="flex items-center gap-2 overflow-hidden mr-2">
+                              <FileText size={16} className="text-blue-500/70 shrink-0" />
+                              <span className="text-slate-300 truncate" title={file.name}>
+                                {file.name}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteFile(file.id, file.name)}
+                              disabled={deletingFileId === file.id}
+                              className="text-slate-600 hover:text-rose-400 p-1 hover:bg-slate-900 rounded transition-colors shrink-0 cursor-pointer"
+                              title="Datei löschen"
+                            >
+                              {deletingFileId === file.id ? (
+                                <Loader2 size={14} className="animate-spin text-rose-400" />
+                              ) : (
+                                <Trash2 size={14} />
+                              )}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Upload Controls */}
+                  <div className="flex flex-col gap-2.5">
+                    {activeProgress && (
+                      <div role="status" aria-live="polite" className="space-y-1.5 mb-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-400 gap-2">
+                          <span className="truncate" title={activeProgress.currentName}>
+                            Lade {activeProgress.currentName}...
+                          </span>
+                          <span className="font-semibold text-blue-400 shrink-0">
+                            {activeProgress.completed}/{activeProgress.total}
+                          </span>
+                        </div>
+                        <progress
+                          value={activeProgress.completed}
+                          max={activeProgress.total}
+                          aria-label={`Upload-Fortschritt für ${label}`}
+                          className="w-full h-1.5 rounded-full overflow-hidden accent-blue-500 [&::-webkit-progress-bar]:bg-slate-900 [&::-webkit-progress-value]:bg-blue-500 [&::-moz-progress-bar]:bg-blue-500"
+                        />
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label
+                        htmlFor={fileInputId}
+                        title="Eine oder mehrere Dateien auswählen"
+                        className={`flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 text-slate-300 font-semibold py-3 px-2 rounded-xl transition-all duration-300 shadow-[0_4px_12px_rgba(0,0,0,0.1)] text-xs text-center focus-within:ring-2 focus-within:ring-blue-500 ${
+                          isAnyUploading
+                            ? "opacity-50 pointer-events-none"
+                            : "cursor-pointer hover:-translate-y-0.5"
+                        }`}
+                      >
+                        <input
+                          type="file"
+                          id={fileInputId}
+                          multiple
+                          onChange={(e) => handleFileUpload(e, fileType, false)}
+                          className="sr-only"
+                          disabled={isAnyUploading}
+                          accept=".pdf,.txt,.md"
+                        />
+                        {isUploadingThis ? (
+                          <>
+                            <Loader2 size={13} className="animate-spin text-blue-500 shrink-0" />
+                            <span>
+                              {activeProgress
+                                ? `${activeProgress.completed}/${activeProgress.total}`
+                                : "Lade..."}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Upload size={13} className="shrink-0" />
+                            <span>Dateien</span>
+                          </>
+                        )}
+                      </label>
+
+                      <label
+                        htmlFor={folderInputId}
+                        title="Ganzen Ordner inkl. Unterordner hochladen"
+                        className={`flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 text-slate-300 font-semibold py-3 px-2 rounded-xl transition-all duration-300 shadow-[0_4px_12px_rgba(0,0,0,0.1)] text-xs text-center focus-within:ring-2 focus-within:ring-blue-500 ${
+                          isAnyUploading
+                            ? "opacity-50 pointer-events-none"
+                            : "cursor-pointer hover:-translate-y-0.5"
+                        }`}
+                      >
+                        <input
+                          type="file"
+                          id={folderInputId}
+                          multiple
+                          {...({ webkitdirectory: "", directory: "" } as React.InputHTMLAttributes<HTMLInputElement>)}
+                          onChange={(e) => handleFileUpload(e, fileType, true)}
+                          className="sr-only"
+                          disabled={isAnyUploading}
+                        />
+                        <FolderUp size={13} className="shrink-0 text-blue-400/90" />
+                        <span>Ordner</span>
+                      </label>
+                    </div>
 
                     {session?.accessToken && (
                       <button
                         type="button"
                         onClick={() => handleGoogleDrivePicker(fileType)}
-                        disabled={uploadingType !== null}
-                        className="flex-1 flex items-center justify-center gap-1.5 bg-gradient-to-r from-emerald-600/5 to-blue-600/5 hover:from-emerald-600/15 hover:to-blue-600/15 border border-emerald-500/20 hover:border-emerald-500/30 text-slate-300 font-semibold py-3 rounded-xl transition-all duration-300 shadow-[0_4px_12px_rgba(0,0,0,0.05)] hover:-translate-y-0.5 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        disabled={isAnyUploading}
+                        className="w-full flex items-center justify-center gap-1.5 bg-gradient-to-r from-emerald-600/5 to-blue-600/5 hover:from-emerald-600/15 hover:to-blue-600/15 border border-emerald-500/20 hover:border-emerald-500/30 text-slate-300 font-semibold py-2.5 rounded-xl transition-all duration-300 shadow-[0_4px_12px_rgba(0,0,0,0.05)] hover:-translate-y-0.5 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
                       >
-                        {uploadingType === fileType ? (
+                        {isUploadingThis ? (
                           <Loader2 size={13} className="animate-spin text-emerald-500" />
                         ) : (
                           <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 87.3 78" fill="none">
@@ -1352,14 +1861,14 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
                             <path d="M56.5 51.3L30.8 78h56.5l-30.8-26.7z" fill="#1A73E8"/>
                           </svg>
                         )}
-                        <span>Aus Drive</span>
+                        <span>Aus Drive (Mehrfachauswahl)</span>
                       </button>
                     )}
                   </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       )}
 

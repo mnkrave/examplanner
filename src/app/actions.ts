@@ -4,7 +4,9 @@ import { prisma } from "@/lib/db";
 import { runMultiAgentAnalysis, ConsolidatedTopic } from "@/lib/agents";
 import { revalidatePath } from "next/cache";
 import { getServerSession } from "next-auth/next";
-import { authOptions } from "@/lib/auth";
+import { authOptions, getAdminEmail, normalizeEmail } from "@/lib/auth";
+import { decryptSecret, encryptSecret, maskSecret } from "@/lib/crypto";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 export interface SubjectListItem {
   id: string;
@@ -14,6 +16,47 @@ export interface SubjectListItem {
   progress: number; // calculated readiness percentage
   createdAt: string;
 }
+
+export interface ApiKeyStatus {
+  hasKey: boolean;
+  maskedKey: string | null;
+}
+
+export interface WhitelistItem {
+  email: string;
+  isOwner: boolean;
+}
+
+class UserFacingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UserFacingError";
+  }
+}
+
+function toSafeError(error: unknown, fallbackMessage: string): Error {
+  if (error instanceof UserFacingError) {
+    return new Error(error.message);
+  }
+  return new Error(fallbackMessage);
+}
+
+const ALLOWED_FILE_CATEGORIES = new Set(["SLIDES", "EXERCISES", "EXAMS"]);
+const ALLOWED_TOPIC_STATUSES = new Set(["RED", "YELLOW", "GREEN"]);
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
+const ALLOWED_EXTENSION_MIME_MAP: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+};
+const ALLOWED_MIME_TYPES = new Set(Object.values(ALLOWED_EXTENSION_MIME_MAP));
+const DRIVE_FILE_ID_REGEX = /^[a-zA-Z0-9_-]{10,128}$/;
+const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const UPLOAD_RATE_LIMIT_MAX = 150;
+const UPLOAD_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+const ANALYZE_RATE_LIMIT_MAX = 5;
+const ANALYZE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 
 // Helper to calculate progress percentage based on topic statuses
 // Green = 100%, Yellow = 50%, Red = 0%
@@ -27,74 +70,162 @@ function calculateProgress(topics: { status: string }[]): number {
   return Math.round((totalScore / topics.length) * 100);
 }
 
-// Helper to get authenticated user ID or throw error
-async function getRequiredSession() {
+// Helper to get authenticated user ID and role or throw error
+async function getRequiredAuth(): Promise<{ userId: string; role: string; accessToken?: string }> {
   const session = await getServerSession(authOptions);
-  if (!session?.user || !session.user.id) {
-    throw new Error("Nicht autorisiert. Bitte melde dich an.");
+  if (!session?.user?.id) {
+    throw new UserFacingError("Nicht autorisiert. Bitte melde dich an.");
   }
-  return session.user.id;
+  return {
+    userId: session.user.id,
+    role: session.user.role || "USER",
+    accessToken: session.accessToken,
+  };
+}
+
+function getSubjectOwnershipWhere(subjectId: string, userId: string, role: string) {
+  if (role === "ADMIN") {
+    return {
+      id: subjectId,
+      OR: [{ userId }, { userId: null }],
+    };
+  }
+  return {
+    id: subjectId,
+    userId,
+  };
+}
+
+function sanitizeUploadedFileName(rawName: string): string {
+  const cleaned = rawName
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[\\/]+/g, " - ")
+    .replace(/\.\.+/g, ".")
+    .trim();
+
+  if (!cleaned) {
+    return "dokument";
+  }
+
+  return cleaned.length > 200 ? cleaned.slice(0, 200) : cleaned;
+}
+
+function resolveValidatedMimeType(fileName: string, buffer: Buffer, providedMime?: string): string {
+  const lowerName = fileName.toLowerCase();
+  const matchedExt = Object.keys(ALLOWED_EXTENSION_MIME_MAP).find((ext) => lowerName.endsWith(ext));
+
+  let canonicalMime: string | null = matchedExt ? ALLOWED_EXTENSION_MIME_MAP[matchedExt] : null;
+  if (!canonicalMime && providedMime && ALLOWED_MIME_TYPES.has(providedMime.toLowerCase())) {
+    canonicalMime = providedMime.toLowerCase();
+  }
+
+  if (!canonicalMime) {
+    throw new UserFacingError(
+      "Nicht unterstützter Dateityp. Erlaubt sind nur PDF-, TXT- und MD-Dateien."
+    );
+  }
+
+  if (canonicalMime === "application/pdf") {
+    const header = buffer.subarray(0, 5).toString("ascii");
+    if (header !== "%PDF-") {
+      throw new UserFacingError(`Die Datei "${fileName}" ist keine gültige PDF-Datei.`);
+    }
+  }
+
+  return canonicalMime;
 }
 
 /**
- * Update the user's custom Gemini API Key
+ * Update (or clear) the user's custom Gemini API Key (encrypted at rest)
  */
 export async function updateGeminiApiKey(key: string) {
   try {
-    const userId = await getRequiredSession();
+    const { userId } = await getRequiredAuth();
+    const trimmed = typeof key === "string" ? key.trim() : "";
+
+    if (trimmed.length > 512) {
+      throw new UserFacingError("Der API-Schlüssel ist ungültig.");
+    }
+
+    const storedValue = trimmed ? encryptSecret(trimmed) : null;
+
     await prisma.user.update({
       where: { id: userId },
-      data: { geminiApiKey: key ? key.trim() : null }
+      data: { geminiApiKey: storedValue },
     });
-    return { success: true };
-  } catch (error: any) {
+
+    return {
+      success: true,
+      hasKey: Boolean(trimmed),
+      maskedKey: trimmed ? maskSecret(trimmed) : null,
+    };
+  } catch (error) {
     console.error("Error updating Gemini API key:", error);
-    throw new Error(error.message || "Fehler beim Speichern des API-Keys");
+    throw toSafeError(error, "Fehler beim Speichern des API-Keys");
   }
 }
 
 /**
- * Fetch the user's custom Gemini API Key status
+ * Fetch only the status and masked preview of the user's Gemini API Key (never plaintext)
  */
-export async function getGeminiApiKey() {
+export async function getGeminiApiKey(): Promise<ApiKeyStatus> {
   try {
     const session = await getServerSession(authOptions);
-    if (!session?.user?.id) return null;
-    
+    if (!session?.user?.id) {
+      return { hasKey: false, maskedKey: null };
+    }
+
     const user = await prisma.user.findUnique({
       where: { id: session.user.id },
-      select: { geminiApiKey: true }
+      select: { geminiApiKey: true },
     });
-    
-    return user?.geminiApiKey || null;
+
+    if (!user?.geminiApiKey) {
+      return { hasKey: false, maskedKey: null };
+    }
+
+    try {
+      const decrypted = decryptSecret(user.geminiApiKey);
+      return {
+        hasKey: Boolean(decrypted),
+        maskedKey: decrypted ? maskSecret(decrypted) : null,
+      };
+    } catch (decryptErr) {
+      console.error("Failed to decrypt stored Gemini API key:", decryptErr);
+      return { hasKey: true, maskedKey: "••••••••" };
+    }
   } catch (error) {
-    console.error("Error reading Gemini API key:", error);
-    return null;
+    console.error("Error reading Gemini API key status:", error);
+    return { hasKey: false, maskedKey: null };
   }
 }
 
 /**
- * Fetch all subjects with file/topic counts and progress (scoped to user)
+ * Fetch all subjects with file/topic counts and progress (strictly scoped to user)
  */
 export async function getSubjects(): Promise<SubjectListItem[]> {
   try {
-    const userId = await getRequiredSession();
+    const { userId, role } = await getRequiredAuth();
+
+    // Automatically migrate any legacy unowned subjects to the Admin once
+    if (role === "ADMIN") {
+      await prisma.subject.updateMany({
+        where: { userId: null },
+        data: { userId },
+      });
+    }
+
     const subjects = await prisma.subject.findMany({
-      where: {
-        OR: [
-          { userId },
-          { userId: null } // allow migration of legacy subjects
-        ]
-      },
+      where: { userId },
       include: {
         _count: {
-          select: { files: true, topics: true }
+          select: { files: true, topics: true },
         },
         topics: {
-          select: { status: true }
-        }
+          select: { status: true },
+        },
       },
-      orderBy: { createdAt: "desc" }
+      orderBy: { createdAt: "desc" },
     });
 
     return subjects.map((sub) => ({
@@ -103,11 +234,11 @@ export async function getSubjects(): Promise<SubjectListItem[]> {
       filesCount: sub._count.files,
       topicsCount: sub._count.topics,
       progress: calculateProgress(sub.topics),
-      createdAt: sub.createdAt.toISOString()
+      createdAt: sub.createdAt.toISOString(),
     }));
   } catch (error) {
     console.error("Error fetching subjects:", error);
-    throw new Error("Fehler beim Laden der Fächer");
+    throw toSafeError(error, "Fehler beim Laden der Fächer");
   }
 }
 
@@ -115,74 +246,68 @@ export async function getSubjects(): Promise<SubjectListItem[]> {
  * Create a new subject (scoped to user)
  */
 export async function createSubject(name: string) {
-  if (!name || name.trim() === "") {
+  const trimmed = typeof name === "string" ? name.trim() : "";
+  if (!trimmed) {
     throw new Error("Name des Fachs darf nicht leer sein");
   }
+  if (trimmed.length > 150) {
+    throw new Error("Name des Fachs darf maximal 150 Zeichen lang sein");
+  }
   try {
-    const userId = await getRequiredSession();
+    const { userId } = await getRequiredAuth();
     const newSubject = await prisma.subject.create({
-      data: { 
-        name: name.trim(),
-        userId
-      }
+      data: {
+        name: trimmed,
+        userId,
+      },
     });
     revalidatePath("/");
     return {
       id: newSubject.id,
       name: newSubject.name,
       createdAt: newSubject.createdAt.toISOString(),
-      updatedAt: newSubject.updatedAt.toISOString()
+      updatedAt: newSubject.updatedAt.toISOString(),
     };
   } catch (error) {
     console.error("Error creating subject:", error);
-    throw new Error("Fehler beim Erstellen des Fachs");
+    throw toSafeError(error, "Fehler beim Erstellen des Fachs");
   }
 }
 
 /**
- * Delete a subject (scoped to user)
+ * Delete a subject (strictly scoped to user)
  */
 export async function deleteSubject(id: string) {
   try {
-    const userId = await getRequiredSession();
-    
-    // Check ownership
+    const { userId, role } = await getRequiredAuth();
+
     const subject = await prisma.subject.findFirst({
-      where: {
-        id,
-        OR: [{ userId }, { userId: null }]
-      }
+      where: getSubjectOwnershipWhere(id, userId, role),
     });
 
     if (!subject) {
-      throw new Error("Fach nicht gefunden oder nicht autorisiert");
+      throw new UserFacingError("Fach nicht gefunden oder nicht autorisiert");
     }
 
     await prisma.subject.delete({
-      where: { id }
+      where: { id: subject.id },
     });
     revalidatePath("/");
     return { success: true };
-  } catch (error: any) {
+  } catch (error) {
     console.error("Error deleting subject:", error);
-    throw new Error(error.message || "Fehler beim Löschen des Fachs");
+    throw toSafeError(error, "Fehler beim Löschen des Fachs");
   }
 }
 
 /**
- * Fetch a single subject with files and topics (scoped to user)
+ * Fetch a single subject with files and topics (strictly scoped to user)
  */
 export async function getSubjectDetail(id: string) {
   try {
-    const userId = await getRequiredSession();
+    const { userId, role } = await getRequiredAuth();
     const subject = await prisma.subject.findFirst({
-      where: {
-        id,
-        OR: [
-          { userId },
-          { userId: null }
-        ]
-      },
+      where: getSubjectOwnershipWhere(id, userId, role),
       include: {
         files: {
           select: {
@@ -190,14 +315,14 @@ export async function getSubjectDetail(id: string) {
             name: true,
             type: true,
             mimeType: true,
-            createdAt: true
+            createdAt: true,
           },
-          orderBy: { createdAt: "desc" }
+          orderBy: { createdAt: "desc" },
         },
         topics: {
-          orderBy: [{ status: "asc" }, { name: "asc" }]
-        }
-      }
+          orderBy: [{ status: "asc" }, { name: "asc" }],
+        },
+      },
     });
 
     if (!subject) return null;
@@ -207,22 +332,22 @@ export async function getSubjectDetail(id: string) {
       name: subject.name,
       createdAt: subject.createdAt.toISOString(),
       updatedAt: subject.updatedAt.toISOString(),
-      files: subject.files.map(f => ({
+      files: subject.files.map((f) => ({
         id: f.id,
         name: f.name,
         type: f.type,
         mimeType: f.mimeType,
-        createdAt: f.createdAt.toISOString()
+        createdAt: f.createdAt.toISOString(),
       })),
-      topics: subject.topics.map(t => {
+      topics: subject.topics.map((t) => {
         let parsedSources = [];
         let parsedSubtopics = [];
         let parsedExercises = [];
         let parsedExams = [];
-        try { parsedSources = JSON.parse(t.sources); } catch(e){}
-        try { parsedSubtopics = JSON.parse(t.subtopics); } catch(e){}
-        try { parsedExercises = JSON.parse(t.exercises); } catch(e){}
-        try { parsedExams = JSON.parse(t.exams); } catch(e){}
+        try { parsedSources = JSON.parse(t.sources); } catch {}
+        try { parsedSubtopics = JSON.parse(t.subtopics); } catch {}
+        try { parsedExercises = JSON.parse(t.exercises); } catch {}
+        try { parsedExams = JSON.parse(t.exams); } catch {}
 
         return {
           id: t.id,
@@ -236,69 +361,101 @@ export async function getSubjectDetail(id: string) {
           exercises: parsedExercises,
           exams: parsedExams,
           createdAt: t.createdAt.toISOString(),
-          updatedAt: t.updatedAt.toISOString()
+          updatedAt: t.updatedAt.toISOString(),
         };
       }),
-      progress: calculateProgress(subject.topics)
+      progress: calculateProgress(subject.topics),
     };
   } catch (error) {
     console.error("Error fetching subject details:", error);
-    throw new Error("Fehler beim Laden des Fachs");
+    throw toSafeError(error, "Fehler beim Laden des Fachs");
   }
 }
 
 /**
- * Upload a file as base64 string (scoped to user)
+ * Upload a file as base64 string (strictly scoped to user & validated server-side)
  */
 export async function uploadFile(formData: FormData) {
   try {
-    const userId = await getRequiredSession();
-    const subjectId = formData.get("subjectId") as string;
-    const type = formData.get("type") as "SLIDES" | "EXERCISES" | "EXAMS";
-    const file = formData.get("file") as File;
+    const { userId, role } = await getRequiredAuth();
 
-    if (!file || !subjectId || !type) {
-      throw new Error("Fehlende Upload-Daten");
+    const rateLimit = checkRateLimit(
+      `upload:${userId}`,
+      UPLOAD_RATE_LIMIT_MAX,
+      UPLOAD_RATE_LIMIT_WINDOW_MS
+    );
+    if (!rateLimit.allowed) {
+      throw new UserFacingError(
+        `Zu viele Uploads in kurzer Zeit. Bitte warte ${rateLimit.retryAfterSeconds} Sekunden.`
+      );
+    }
+
+    const subjectId = formData.get("subjectId");
+    const type = formData.get("type");
+    const file = formData.get("file");
+    const displayNameRaw = formData.get("displayName");
+
+    if (
+      typeof subjectId !== "string" ||
+      !subjectId ||
+      typeof type !== "string" ||
+      !ALLOWED_FILE_CATEGORIES.has(type) ||
+      !(file instanceof File)
+    ) {
+      throw new UserFacingError("Fehlende oder ungültige Upload-Daten");
+    }
+
+    if (file.size === 0) {
+      throw new UserFacingError(`Die Datei "${file.name}" ist leer.`);
+    }
+
+    if (file.size > MAX_UPLOAD_BYTES) {
+      throw new UserFacingError(`Die Datei "${file.name}" ist zu groß (maximal 15 MB).`);
     }
 
     // Verify ownership of the subject
     const subject = await prisma.subject.findFirst({
-      where: {
-        id: subjectId,
-        OR: [{ userId }, { userId: null }]
-      }
+      where: getSubjectOwnershipWhere(subjectId, userId, role),
     });
 
     if (!subject) {
-      throw new Error("Fach nicht gefunden oder nicht autorisiert");
+      throw new UserFacingError("Fach nicht gefunden oder nicht autorisiert");
     }
 
     const buffer = Buffer.from(await file.arrayBuffer());
+    if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+      throw new UserFacingError(`Die Datei "${file.name}" überschreitet das Limit von 15 MB.`);
+    }
+
+    const rawName =
+      typeof displayNameRaw === "string" && displayNameRaw.trim()
+        ? displayNameRaw
+        : file.name;
+    const name = sanitizeUploadedFileName(rawName);
+    const mimeType = resolveValidatedMimeType(name, buffer, file.type);
     const base64 = buffer.toString("base64");
-    const name = file.name;
-    const mimeType = file.type;
 
     const newFile = await prisma.file.create({
       data: {
-        subjectId,
+        subjectId: subject.id,
         name,
         type,
         mimeType,
-        base64
-      }
+        base64,
+      },
     });
 
-    revalidatePath(`/subjects/${subjectId}`);
+    revalidatePath(`/subjects/${subject.id}`);
     return {
       id: newFile.id,
       name: newFile.name,
       type: newFile.type,
       mimeType: newFile.mimeType,
-      createdAt: newFile.createdAt.toISOString()
+      createdAt: newFile.createdAt.toISOString(),
     };
-  } catch (error: any) {
+  } catch (error) {
     console.error("Error uploading file:", error);
-    throw new Error(error.message || "Fehler beim Hochladen der Datei");
+    throw toSafeError(error, "Fehler beim Hochladen der Datei");
   }
 }
 
@@ -313,129 +470,182 @@ export async function uploadFileFromDrive(
   type: "SLIDES" | "EXERCISES" | "EXAMS"
 ) {
   try {
-    const userId = await getRequiredSession();
-    
+    const { userId, role, accessToken } = await getRequiredAuth();
+
+    const rateLimit = checkRateLimit(
+      `upload:${userId}`,
+      UPLOAD_RATE_LIMIT_MAX,
+      UPLOAD_RATE_LIMIT_WINDOW_MS
+    );
+    if (!rateLimit.allowed) {
+      throw new UserFacingError(
+        `Zu viele Uploads in kurzer Zeit. Bitte warte ${rateLimit.retryAfterSeconds} Sekunden.`
+      );
+    }
+
+    if (!ALLOWED_FILE_CATEGORIES.has(type)) {
+      throw new UserFacingError("Ungültige Dateikategorie");
+    }
+
+    if (!DRIVE_FILE_ID_REGEX.test(fileId)) {
+      throw new UserFacingError("Ungültige Google Drive Datei-ID");
+    }
+
     // 1. Verify subject ownership
     const subject = await prisma.subject.findFirst({
-      where: {
-        id: subjectId,
-        OR: [{ userId }, { userId: null }]
-      }
+      where: getSubjectOwnershipWhere(subjectId, userId, role),
     });
 
     if (!subject) {
-      throw new Error("Fach nicht gefunden oder nicht autorisiert");
+      throw new UserFacingError("Fach nicht gefunden oder nicht autorisiert");
     }
-
-    // 2. Fetch session to get OAuth accessToken
-    const session = await getServerSession(authOptions);
-    const accessToken = (session as any)?.accessToken;
 
     if (!accessToken) {
-      throw new Error("Kein Google Drive Zugriffstoken vorhanden. Bitte melde dich erneut mit Google an.");
+      throw new UserFacingError(
+        "Kein Google Drive Zugriffstoken vorhanden. Bitte melde dich erneut mit Google an."
+      );
     }
 
-    // 3. Download file from Google Drive API
+    // 2. Download file from Google Drive API
     const response = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
       {
         headers: {
-          Authorization: `Bearer ${accessToken}`
-        }
+          Authorization: `Bearer ${accessToken}`,
+        },
       }
     );
 
     if (!response.ok) {
       const errText = await response.text();
       console.error("Google Drive download failed:", errText);
-      throw new Error("Download von Google Drive fehlgeschlagen. Bitte überprüfe die Berechtigungen.");
+      throw new UserFacingError(
+        "Download von Google Drive fehlgeschlagen. Bitte überprüfe die Berechtigungen."
+      );
     }
 
-    // 4. Read response as base64
-    const arrayBuffer = await response.arrayBuffer();
-    const base64 = Buffer.from(arrayBuffer).toString("base64");
+    const contentLengthHeader = response.headers.get("content-length");
+    if (contentLengthHeader && Number(contentLengthHeader) > MAX_UPLOAD_BYTES) {
+      throw new UserFacingError(`Die Datei "${fileName}" ist zu groß (maximal 15 MB).`);
+    }
 
-    // 5. Store in database
+    // 3. Read and validate buffer
+    const arrayBuffer = await response.arrayBuffer();
+    if (arrayBuffer.byteLength === 0) {
+      throw new UserFacingError(`Die Datei "${fileName}" ist leer.`);
+    }
+    if (arrayBuffer.byteLength > MAX_UPLOAD_BYTES) {
+      throw new UserFacingError(`Die Datei "${fileName}" ist zu groß (maximal 15 MB).`);
+    }
+
+    const buffer = Buffer.from(arrayBuffer);
+    const safeName = sanitizeUploadedFileName(fileName);
+    const safeMimeType = resolveValidatedMimeType(safeName, buffer, mimeType);
+    const base64 = buffer.toString("base64");
+
+    // 4. Store in database
     const newFile = await prisma.file.create({
       data: {
-        subjectId,
-        name: fileName,
+        subjectId: subject.id,
+        name: safeName,
         type,
-        mimeType,
-        base64
-      }
+        mimeType: safeMimeType,
+        base64,
+      },
     });
 
-    revalidatePath(`/subjects/${subjectId}`);
+    revalidatePath(`/subjects/${subject.id}`);
     return {
       id: newFile.id,
       name: newFile.name,
       type: newFile.type,
       mimeType: newFile.mimeType,
-      createdAt: newFile.createdAt.toISOString()
+      createdAt: newFile.createdAt.toISOString(),
     };
-  } catch (error: any) {
+  } catch (error) {
     console.error("Error uploading file from Google Drive:", error);
-    throw new Error(error.message || "Fehler beim Laden aus Google Drive");
+    throw toSafeError(error, "Fehler beim Laden aus Google Drive");
   }
 }
 
-
 /**
- * Delete a file (scoped to user)
+ * Delete a file (strictly scoped to user and subjectId to prevent IDOR)
  */
 export async function deleteFile(subjectId: string, fileId: string) {
   try {
-    const userId = await getRequiredSession();
-    
+    const { userId, role } = await getRequiredAuth();
+
     // Check subject ownership
     const subject = await prisma.subject.findFirst({
-      where: {
-        id: subjectId,
-        OR: [{ userId }, { userId: null }]
-      }
+      where: getSubjectOwnershipWhere(subjectId, userId, role),
     });
 
     if (!subject) {
-      throw new Error("Fach nicht gefunden oder nicht autorisiert");
+      throw new UserFacingError("Fach nicht gefunden oder nicht autorisiert");
     }
 
-    await prisma.file.delete({
-      where: { id: fileId }
+    // Bind deletion strictly to both fileId AND subjectId
+    const deleted = await prisma.file.deleteMany({
+      where: {
+        id: fileId,
+        subjectId: subject.id,
+      },
     });
-    revalidatePath(`/subjects/${subjectId}`);
+
+    if (deleted.count === 0) {
+      throw new UserFacingError("Datei nicht gefunden oder nicht autorisiert");
+    }
+
+    revalidatePath(`/subjects/${subject.id}`);
     return { success: true };
-  } catch (error: any) {
+  } catch (error) {
     console.error("Error deleting file:", error);
-    throw new Error(error.message || "Fehler beim Löschen der Datei");
+    throw toSafeError(error, "Fehler beim Löschen der Datei");
   }
 }
 
 /**
- * Toggle the status of a topic (scoped to user)
+ * Toggle the status of a topic (strictly scoped to user and subjectId to prevent IDOR)
  */
-export async function toggleTopicStatus(subjectId: string, topicId: string, status: "RED" | "YELLOW" | "GREEN") {
+export async function toggleTopicStatus(
+  subjectId: string,
+  topicId: string,
+  status: "RED" | "YELLOW" | "GREEN"
+) {
   try {
-    const userId = await getRequiredSession();
-    
+    const { userId, role } = await getRequiredAuth();
+
+    if (!ALLOWED_TOPIC_STATUSES.has(status)) {
+      throw new UserFacingError("Ungültiger Lernstatus");
+    }
+
     // Check subject ownership
     const subject = await prisma.subject.findFirst({
-      where: {
-        id: subjectId,
-        OR: [{ userId }, { userId: null }]
-      }
+      where: getSubjectOwnershipWhere(subjectId, userId, role),
     });
 
     if (!subject) {
-      throw new Error("Fach nicht gefunden oder nicht autorisiert");
+      throw new UserFacingError("Fach nicht gefunden oder nicht autorisiert");
+    }
+
+    // Verify topic actually belongs to this subject
+    const existingTopic = await prisma.topic.findFirst({
+      where: {
+        id: topicId,
+        subjectId: subject.id,
+      },
+    });
+
+    if (!existingTopic) {
+      throw new UserFacingError("Thema nicht gefunden oder nicht autorisiert");
     }
 
     const updatedTopic = await prisma.topic.update({
-      where: { id: topicId },
-      data: { status }
+      where: { id: existingTopic.id },
+      data: { status },
     });
-    
-    revalidatePath(`/subjects/${subjectId}`);
+
+    revalidatePath(`/subjects/${subject.id}`);
     revalidatePath("/");
     return {
       id: updatedTopic.id,
@@ -446,108 +656,135 @@ export async function toggleTopicStatus(subjectId: string, topicId: string, stat
       difficulty: updatedTopic.difficulty,
       sources: updatedTopic.sources,
       createdAt: updatedTopic.createdAt.toISOString(),
-      updatedAt: updatedTopic.updatedAt.toISOString()
+      updatedAt: updatedTopic.updatedAt.toISOString(),
     };
-  } catch (error: any) {
+  } catch (error) {
     console.error("Error updating topic status:", error);
-    throw new Error(error.message || "Fehler beim Aktualisieren des Status");
+    throw toSafeError(error, "Fehler beim Aktualisieren des Status");
   }
 }
 
 /**
- * Run the Multi-Agent AI Analysis on the subject's uploaded files (scoped to user and using user API key)
+ * Run the Multi-Agent AI Analysis on the subject's uploaded files (rate-limited & user-scoped)
  */
 export async function analyzeSubject(subjectId: string) {
   try {
-    const userId = await getRequiredSession();
+    const { userId, role } = await getRequiredAuth();
+
+    const rateLimit = checkRateLimit(
+      `analyze:${userId}`,
+      ANALYZE_RATE_LIMIT_MAX,
+      ANALYZE_RATE_LIMIT_WINDOW_MS
+    );
+    if (!rateLimit.allowed) {
+      return {
+        success: false,
+        error: `Zu viele KI-Analysen in kurzer Zeit. Bitte warte ${rateLimit.retryAfterSeconds} Sekunden.`,
+      };
+    }
 
     // 1. Fetch subject and check ownership
     const subject = await prisma.subject.findFirst({
-      where: { 
-        id: subjectId,
-        OR: [
-          { userId },
-          { userId: null }
-        ]
-      },
-      include: { files: true }
+      where: getSubjectOwnershipWhere(subjectId, userId, role),
+      include: { files: true },
     });
 
     if (!subject) {
-      throw new Error("Fach nicht gefunden oder nicht autorisiert");
+      throw new UserFacingError("Fach nicht gefunden oder nicht autorisiert");
     }
 
     if (subject.files.length === 0) {
-      throw new Error("Bitte lade zuerst mindestens eine Datei hoch");
+      throw new UserFacingError("Bitte lade zuerst mindestens eine Datei hoch");
     }
 
-    // Fetch user's custom API key
+    // Fetch and decrypt user's custom API key
     const dbUser = await prisma.user.findUnique({
       where: { id: userId },
-      select: { geminiApiKey: true }
+      select: { geminiApiKey: true },
     });
 
+    let resolvedApiKey: string | null = null;
+    if (dbUser?.geminiApiKey) {
+      resolvedApiKey = decryptSecret(dbUser.geminiApiKey);
+    } else if (role === "ADMIN" || process.env.ALLOW_SHARED_GEMINI_KEY === "true") {
+      resolvedApiKey = process.env.GEMINI_API_KEY || null;
+    }
+
+    if (!resolvedApiKey) {
+      throw new UserFacingError(
+        "Bitte hinterlege deinen eigenen Gemini API-Key in den Profileinstellungen, um die AI-Analyse auszuführen."
+      );
+    }
+
     // 2. Group files by type
-    const slides = subject.files.filter(f => f.type === "SLIDES");
-    const exercises = subject.files.filter(f => f.type === "EXERCISES");
-    const exams = subject.files.filter(f => f.type === "EXAMS");
+    const slides = subject.files.filter((f) => f.type === "SLIDES");
+    const exercises = subject.files.filter((f) => f.type === "EXERCISES");
+    const exams = subject.files.filter((f) => f.type === "EXAMS");
 
     // 3. Run the AI pipeline
     const consolidatedTopics: ConsolidatedTopic[] = await runMultiAgentAnalysis(
       slides,
       exercises,
       exams,
-      dbUser?.geminiApiKey
+      resolvedApiKey
     );
 
-    // 4. Delete existing topics for this subject
-    await prisma.topic.deleteMany({
-      where: { subjectId }
+    // 4. Replace topics for this subject in a transaction
+    await prisma.$transaction(async (tx) => {
+      await tx.topic.deleteMany({
+        where: { subjectId: subject.id },
+      });
+
+      if (consolidatedTopics.length > 0) {
+        await tx.topic.createMany({
+          data: consolidatedTopics.map((topic) => ({
+            subjectId: subject.id,
+            name: topic.name,
+            category: topic.category,
+            description: topic.description,
+            status: "RED", // default new topics to RED
+            difficulty: topic.difficulty,
+            sources: JSON.stringify(topic.sources),
+            subtopics: JSON.stringify(topic.subtopics),
+            exercises: JSON.stringify(topic.exercises),
+            exams: JSON.stringify(topic.exams),
+          })),
+        });
+      }
     });
 
-    // 5. Create new topics in database
-    if (consolidatedTopics.length > 0) {
-      await prisma.topic.createMany({
-        data: consolidatedTopics.map((topic) => ({
-          subjectId,
-          name: topic.name,
-          category: topic.category,
-          description: topic.description,
-          status: "RED", // default new topics to RED
-          difficulty: topic.difficulty,
-          sources: JSON.stringify(topic.sources),
-          subtopics: JSON.stringify(topic.subtopics),
-          exercises: JSON.stringify(topic.exercises),
-          exams: JSON.stringify(topic.exams)
-        }))
-      });
-    }
-
-    revalidatePath(`/subjects/${subjectId}`);
+    revalidatePath(`/subjects/${subject.id}`);
     revalidatePath("/");
     return { success: true, count: consolidatedTopics.length };
-  } catch (error: any) {
+  } catch (error) {
     console.error("Error analyzing subject:", error);
-    return { success: false, error: error.message || "Fehler bei der AI-Analyse" };
+    const safe = toSafeError(error, "Fehler bei der AI-Analyse");
+    return { success: false, error: safe.message };
   }
 }
 
 /**
  * Fetch all whitelisted emails (Admin only)
  */
-export async function getWhitelistedEmails(): Promise<string[]> {
+export async function getWhitelistedEmails(): Promise<WhitelistItem[]> {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user || session.user.role !== "ADMIN") {
-      throw new Error("Nicht autorisiert. Nur Admins können die Whitelist einsehen.");
+    const { role } = await getRequiredAuth();
+    if (role !== "ADMIN") {
+      throw new UserFacingError(
+        "Nicht autorisiert. Nur Admins können die Whitelist einsehen."
+      );
     }
+    const adminEmail = getAdminEmail();
     const emails = await prisma.whitelistedEmail.findMany({
-      orderBy: { email: "asc" }
+      orderBy: { email: "asc" },
     });
-    return emails.map(e => e.email);
-  } catch (error: any) {
+    return emails.map((e) => ({
+      email: e.email,
+      isOwner: e.email.toLowerCase() === adminEmail,
+    }));
+  } catch (error) {
     console.error("Error fetching whitelist:", error);
-    throw new Error(error.message || "Fehler beim Laden der Whitelist");
+    throw toSafeError(error, "Fehler beim Laden der Whitelist");
   }
 }
 
@@ -556,30 +793,32 @@ export async function getWhitelistedEmails(): Promise<string[]> {
  */
 export async function addWhitelistedEmail(email: string) {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user || session.user.role !== "ADMIN") {
-      throw new Error("Nicht autorisiert. Nur Admins können die Whitelist bearbeiten.");
+    const { role } = await getRequiredAuth();
+    if (role !== "ADMIN") {
+      throw new UserFacingError(
+        "Nicht autorisiert. Nur Admins können die Whitelist bearbeiten."
+      );
     }
-    if (!email || !email.trim()) {
-      throw new Error("Email darf nicht leer sein.");
+    const emailLower = typeof email === "string" ? normalizeEmail(email) : "";
+    if (!emailLower || !SIMPLE_EMAIL_REGEX.test(emailLower) || emailLower.length > 254) {
+      throw new UserFacingError("Bitte gib eine gültige E-Mail-Adresse ein.");
     }
-    const emailLower = email.trim().toLowerCase();
-    
+
     // Check if already whitelisted
     const exists = await prisma.whitelistedEmail.findUnique({
-      where: { email: emailLower }
+      where: { email: emailLower },
     });
     if (exists) {
-      throw new Error("Diese Email ist bereits whitelisted.");
+      throw new UserFacingError("Diese Email ist bereits whitelisted.");
     }
 
     await prisma.whitelistedEmail.create({
-      data: { email: emailLower }
+      data: { email: emailLower },
     });
     return { success: true };
-  } catch (error: any) {
+  } catch (error) {
     console.error("Error adding to whitelist:", error);
-    throw new Error(error.message || "Fehler beim Hinzufügen zur Whitelist");
+    throw toSafeError(error, "Fehler beim Hinzufügen zur Whitelist");
   }
 }
 
@@ -588,22 +827,25 @@ export async function addWhitelistedEmail(email: string) {
  */
 export async function removeWhitelistedEmail(email: string) {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user || session.user.role !== "ADMIN") {
-      throw new Error("Nicht autorisiert. Nur Admins können die Whitelist bearbeiten.");
+    const { role } = await getRequiredAuth();
+    if (role !== "ADMIN") {
+      throw new UserFacingError(
+        "Nicht autorisiert. Nur Admins können die Whitelist bearbeiten."
+      );
     }
-    const emailLower = email.trim().toLowerCase();
-    if (emailLower === "lukasreinle0@gmail.com") {
-      throw new Error("Der Super-Admin kann nicht von der Whitelist entfernt werden.");
+    const emailLower = typeof email === "string" ? normalizeEmail(email) : "";
+    if (emailLower === getAdminEmail()) {
+      throw new UserFacingError(
+        "Der Super-Admin kann nicht von der Whitelist entfernt werden."
+      );
     }
 
     await prisma.whitelistedEmail.delete({
-      where: { email: emailLower }
+      where: { email: emailLower },
     });
     return { success: true };
-  } catch (error: any) {
+  } catch (error) {
     console.error("Error removing from whitelist:", error);
-    throw new Error(error.message || "Fehler beim Entfernen von der Whitelist");
+    throw toSafeError(error, "Fehler beim Entfernen von der Whitelist");
   }
 }
-

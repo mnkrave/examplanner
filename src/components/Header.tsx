@@ -10,6 +10,7 @@ import {
   getWhitelistedEmails,
   addWhitelistedEmail,
   removeWhitelistedEmail,
+  type WhitelistItem,
 } from "@/app/actions";
 
 export default function Header() {
@@ -18,8 +19,9 @@ export default function Header() {
   const [activeTab, setActiveTab] = useState<"api" | "whitelist">("api");
   const isAdmin = session?.user?.role === "ADMIN";
 
-  // API Key States
+  // API Key States (never holds plaintext saved key from server)
   const [apiKey, setApiKey] = useState("");
+  const [maskedApiKey, setMaskedApiKey] = useState<string | null>(null);
   const [isKeySaved, setIsKeySaved] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -28,7 +30,7 @@ export default function Header() {
   const [isGetStartedOpen, setIsGetStartedOpen] = useState(false);
 
   // Whitelist States
-  const [whitelistEmails, setWhitelistEmails] = useState<string[]>([]);
+  const [whitelistEmails, setWhitelistEmails] = useState<WhitelistItem[]>([]);
   const [newEmail, setNewEmail] = useState("");
   const [whitelistLoading, setWhitelistLoading] = useState(false);
   const [whitelistError, setWhitelistError] = useState<string | null>(null);
@@ -38,39 +40,34 @@ export default function Header() {
   useEffect(() => {
     if (session) {
       getGeminiApiKey()
-        .then((key) => {
-          setHasApiKey(!!key);
-          if (key) {
-            setApiKey(key);
-            setIsKeySaved(true);
-          } else {
-            setApiKey("");
-            setIsKeySaved(false);
-          }
+        .then((status) => {
+          setHasApiKey(status.hasKey);
+          setIsKeySaved(status.hasKey);
+          setMaskedApiKey(status.maskedKey);
+          setApiKey("");
         })
         .catch(() => {
           setHasApiKey(false);
+          setIsKeySaved(false);
+          setMaskedApiKey(null);
         });
     }
   }, [session]);
 
-  // Fetch API key status on mount / modal open
+  // Fetch API key status on modal open
   useEffect(() => {
     if (isModalOpen && session && activeTab === "api") {
       setIsLoading(true);
       setError(null);
       getGeminiApiKey()
-        .then((key) => {
-          if (key) {
-            setApiKey(key);
-            setIsKeySaved(true);
-          } else {
-            setApiKey("");
-            setIsKeySaved(false);
-          }
+        .then((status) => {
+          setIsKeySaved(status.hasKey);
+          setHasApiKey(status.hasKey);
+          setMaskedApiKey(status.maskedKey);
+          setApiKey("");
         })
         .catch(() => {
-          setError("Fehler beim Laden des API-Schlüssels.");
+          setError("Fehler beim Laden des API-Schlüssel-Status.");
         })
         .finally(() => {
           setIsLoading(false);
@@ -100,26 +97,26 @@ export default function Header() {
 
   const handleSaveApiKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmed = apiKey.trim();
+    if (!trimmed) {
+      setError("Bitte gib einen gültigen Gemini API-Schlüssel ein.");
+      return;
+    }
+
     setIsLoading(true);
     setError(null);
     setSuccess(null);
     try {
-      await updateGeminiApiKey(apiKey);
-      const isSaved = !!apiKey.trim();
-      setIsKeySaved(isSaved);
-      setHasApiKey(isSaved);
-      setSuccess(apiKey.trim() ? "API-Schlüssel erfolgreich gespeichert!" : "API-Schlüssel gelöscht.");
-      if (!apiKey.trim()) {
-        setApiKey("");
-      }
-      if (isSaved) {
-        setTimeout(() => {
-          setSuccess(null);
-          setIsGetStartedOpen(false);
-        }, 1500);
-      } else {
-        setTimeout(() => setSuccess(null), 3000);
-      }
+      const result = await updateGeminiApiKey(trimmed);
+      setIsKeySaved(result.hasKey);
+      setHasApiKey(result.hasKey);
+      setMaskedApiKey(result.maskedKey);
+      setApiKey("");
+      setSuccess("API-Schlüssel verschlüsselt gespeichert!");
+      setTimeout(() => {
+        setSuccess(null);
+        setIsGetStartedOpen(false);
+      }, 1500);
     } catch (err: any) {
       setError(err.message || "Fehler beim Speichern des API-Schlüssels.");
     } finally {
@@ -135,6 +132,7 @@ export default function Header() {
     try {
       await updateGeminiApiKey("");
       setApiKey("");
+      setMaskedApiKey(null);
       setIsKeySaved(false);
       setHasApiKey(false);
       setSuccess("API-Schlüssel gelöscht.");
@@ -262,7 +260,8 @@ export default function Header() {
                       <div className="relative">
                         <input
                           type="password"
-                          placeholder={isKeySaved ? "••••••••••••••••••••••••••••••••" : "AIzaSy..."}
+                          autoComplete="off"
+                          placeholder={isKeySaved ? `Gespeichert (${maskedApiKey || "••••••••"})` : "AIzaSy..."}
                           value={apiKey}
                           onChange={(e) => setApiKey(e.target.value)}
                           disabled={isLoading}
@@ -415,11 +414,16 @@ export default function Header() {
                     <div className="relative">
                       <input
                         type="password"
-                        placeholder={isKeySaved ? "••••••••••••••••••••••••••••••••" : "AIzaSy..."}
+                        autoComplete="off"
+                        placeholder={
+                          isKeySaved
+                            ? `Gespeichert (${maskedApiKey || "••••••••"}) – neuen Key eingeben`
+                            : "AIzaSy..."
+                        }
                         value={apiKey}
                         onChange={(e) => setApiKey(e.target.value)}
                         disabled={isLoading}
-                        className="w-full pl-3 pr-10 py-3 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 placeholder-slate-700 focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/30 transition-all text-sm"
+                        className="w-full pl-3 pr-10 py-3 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 placeholder-slate-600 focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/30 transition-all text-sm"
                       />
                       {isKeySaved && (
                         <div className="absolute inset-y-0 right-3 flex items-center text-emerald-400" title="API Key aktiv">
@@ -551,21 +555,20 @@ export default function Header() {
                         Keine Emails whitelisted.
                       </p>
                     ) : (
-                      whitelistEmails.map((email) => {
-                        const isSuperAdmin = email === "lukasreinle0@gmail.com";
+                      whitelistEmails.map((entry) => {
                         return (
                           <div
-                            key={email}
+                            key={entry.email}
                             className="px-3 py-2 flex items-center justify-between text-xs text-slate-300"
                           >
-                            <span className="truncate">{email}</span>
-                            {isSuperAdmin ? (
+                            <span className="truncate">{entry.email}</span>
+                            {entry.isOwner ? (
                               <span className="text-[8px] font-bold text-slate-500 uppercase tracking-widest">
                                 Owner
                               </span>
                             ) : (
                               <button
-                                onClick={() => handleRemoveEmail(email)}
+                                onClick={() => handleRemoveEmail(entry.email)}
                                 disabled={whitelistLoading}
                                 className="text-slate-650 hover:text-rose-400 p-1 rounded transition-colors bg-transparent border-none cursor-pointer"
                                 title="Whitelist-Eintrag löschen"
