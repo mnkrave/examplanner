@@ -1,12 +1,24 @@
 "use server";
 
 import { prisma } from "@/lib/db";
-import { runMultiAgentAnalysis, ConsolidatedTopic } from "@/lib/agents";
+import { AiPipelineError, runMultiAgentAnalysis, ConsolidatedTopic } from "@/lib/agents";
 import { revalidatePath } from "next/cache";
 import { getServerSession } from "next-auth/next";
 import { authOptions, getAdminEmail, normalizeEmail } from "@/lib/auth";
 import { decryptSecret, encryptSecret, maskSecret } from "@/lib/crypto";
 import { checkRateLimit } from "@/lib/rate-limit";
+import {
+  deleteStoredFiles,
+  encodeBlobReference,
+  hasValidPdfHeader,
+  inferCanonicalMimeFromName,
+  isBlobStorageConfigured,
+  MAX_BLOB_UPLOAD_BYTES,
+  readBlobHeadBytes,
+  sanitizeUploadedFileName,
+  storeFileBuffer,
+  verifyPrivateBlob,
+} from "@/lib/file-storage";
 
 export interface SubjectListItem {
   id: string;
@@ -35,7 +47,7 @@ class UserFacingError extends Error {
 }
 
 function toSafeError(error: unknown, fallbackMessage: string): Error {
-  if (error instanceof UserFacingError) {
+  if (error instanceof UserFacingError || error instanceof AiPipelineError) {
     return new Error(error.message);
   }
   return new Error(fallbackMessage);
@@ -43,13 +55,7 @@ function toSafeError(error: unknown, fallbackMessage: string): Error {
 
 const ALLOWED_FILE_CATEGORIES = new Set(["SLIDES", "EXERCISES", "EXAMS"]);
 const ALLOWED_TOPIC_STATUSES = new Set(["RED", "YELLOW", "GREEN"]);
-const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
-const ALLOWED_EXTENSION_MIME_MAP: Record<string, string> = {
-  ".pdf": "application/pdf",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-};
-const ALLOWED_MIME_TYPES = new Set(Object.values(ALLOWED_EXTENSION_MIME_MAP));
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB fallback when Blob is not configured
 const DRIVE_FILE_ID_REGEX = /^[a-zA-Z0-9_-]{10,128}$/;
 const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -96,28 +102,8 @@ function getSubjectOwnershipWhere(subjectId: string, userId: string, role: strin
   };
 }
 
-function sanitizeUploadedFileName(rawName: string): string {
-  const cleaned = rawName
-    .replace(/[\u0000-\u001f\u007f]/g, "")
-    .replace(/[\\/]+/g, " - ")
-    .replace(/\.\.+/g, ".")
-    .trim();
-
-  if (!cleaned) {
-    return "dokument";
-  }
-
-  return cleaned.length > 200 ? cleaned.slice(0, 200) : cleaned;
-}
-
 function resolveValidatedMimeType(fileName: string, buffer: Buffer, providedMime?: string): string {
-  const lowerName = fileName.toLowerCase();
-  const matchedExt = Object.keys(ALLOWED_EXTENSION_MIME_MAP).find((ext) => lowerName.endsWith(ext));
-
-  let canonicalMime: string | null = matchedExt ? ALLOWED_EXTENSION_MIME_MAP[matchedExt] : null;
-  if (!canonicalMime && providedMime && ALLOWED_MIME_TYPES.has(providedMime.toLowerCase())) {
-    canonicalMime = providedMime.toLowerCase();
-  }
+  const canonicalMime = inferCanonicalMimeFromName(fileName, providedMime);
 
   if (!canonicalMime) {
     throw new UserFacingError(
@@ -125,11 +111,8 @@ function resolveValidatedMimeType(fileName: string, buffer: Buffer, providedMime
     );
   }
 
-  if (canonicalMime === "application/pdf") {
-    const header = buffer.subarray(0, 5).toString("ascii");
-    if (header !== "%PDF-") {
-      throw new UserFacingError(`Die Datei "${fileName}" ist keine gültige PDF-Datei.`);
-    }
+  if (canonicalMime === "application/pdf" && !hasValidPdfHeader(buffer)) {
+    throw new UserFacingError(`Die Datei "${fileName}" ist keine gültige PDF-Datei.`);
   }
 
   return canonicalMime;
@@ -283,11 +266,18 @@ export async function deleteSubject(id: string) {
 
     const subject = await prisma.subject.findFirst({
       where: getSubjectOwnershipWhere(id, userId, role),
+      include: {
+        files: {
+          select: { base64: true },
+        },
+      },
     });
 
     if (!subject) {
       throw new UserFacingError("Fach nicht gefunden oder nicht autorisiert");
     }
+
+    await deleteStoredFiles(subject.files.map((f) => f.base64));
 
     await prisma.subject.delete({
       where: { id: subject.id },
@@ -433,7 +423,7 @@ export async function uploadFile(formData: FormData) {
         : file.name;
     const name = sanitizeUploadedFileName(rawName);
     const mimeType = resolveValidatedMimeType(name, buffer, file.type);
-    const base64 = buffer.toString("base64");
+    const storedContent = await storeFileBuffer(subject.id, name, mimeType, buffer);
 
     const newFile = await prisma.file.create({
       data: {
@@ -441,7 +431,7 @@ export async function uploadFile(formData: FormData) {
         name,
         type,
         mimeType,
-        base64,
+        base64: storedContent,
       },
     });
 
@@ -456,6 +446,93 @@ export async function uploadFile(formData: FormData) {
   } catch (error) {
     console.error("Error uploading file:", error);
     throw toSafeError(error, "Fehler beim Hochladen der Datei");
+  }
+}
+
+/**
+ * Register a file that was uploaded directly from the browser to Private Vercel Blob
+ */
+export async function registerUploadedBlobFile(params: {
+  subjectId: string;
+  type: "SLIDES" | "EXERCISES" | "EXAMS";
+  displayName: string;
+  blobPathname: string;
+}) {
+  try {
+    if (!isBlobStorageConfigured()) {
+      throw new UserFacingError("Vercel Blob ist nicht konfiguriert.");
+    }
+
+    const { userId, role } = await getRequiredAuth();
+    const { subjectId, type, displayName, blobPathname } = params;
+
+    if (
+      !subjectId ||
+      !ALLOWED_FILE_CATEGORIES.has(type) ||
+      typeof blobPathname !== "string" ||
+      !blobPathname
+    ) {
+      throw new UserFacingError("Fehlende oder ungültige Upload-Daten");
+    }
+
+    const subject = await prisma.subject.findFirst({
+      where: getSubjectOwnershipWhere(subjectId, userId, role),
+      select: { id: true },
+    });
+
+    if (!subject) {
+      throw new UserFacingError("Fach nicht gefunden oder nicht autorisiert");
+    }
+
+    const expectedPrefix = `subjects/${subject.id}/`;
+    if (!blobPathname.startsWith(expectedPrefix) || blobPathname.includes("..")) {
+      throw new UserFacingError("Ungültiger Blob-Pfad.");
+    }
+
+    const metadata = await verifyPrivateBlob(blobPathname);
+    if (!metadata || metadata.size <= 0 || metadata.size > MAX_BLOB_UPLOAD_BYTES) {
+      await deleteStoredFiles([encodeBlobReference(blobPathname)]);
+      throw new UserFacingError("Die hochgeladene Datei ist leer oder überschreitet das 50-MB-Limit.");
+    }
+
+    const safeName = sanitizeUploadedFileName(displayName);
+    const canonicalMime = inferCanonicalMimeFromName(safeName, metadata.contentType);
+    if (!canonicalMime) {
+      await deleteStoredFiles([encodeBlobReference(blobPathname)]);
+      throw new UserFacingError(
+        "Nicht unterstützter Dateityp. Erlaubt sind nur PDF-, TXT- und MD-Dateien."
+      );
+    }
+
+    if (canonicalMime === "application/pdf") {
+      const headBytes = await readBlobHeadBytes(blobPathname, 8);
+      if (!hasValidPdfHeader(headBytes)) {
+        await deleteStoredFiles([encodeBlobReference(blobPathname)]);
+        throw new UserFacingError(`Die Datei "${safeName}" ist keine gültige PDF-Datei.`);
+      }
+    }
+
+    const newFile = await prisma.file.create({
+      data: {
+        subjectId: subject.id,
+        name: safeName,
+        type,
+        mimeType: canonicalMime,
+        base64: encodeBlobReference(blobPathname),
+      },
+    });
+
+    revalidatePath(`/subjects/${subject.id}`);
+    return {
+      id: newFile.id,
+      name: newFile.name,
+      type: newFile.type,
+      mimeType: newFile.mimeType,
+      createdAt: newFile.createdAt.toISOString(),
+    };
+  } catch (error) {
+    console.error("Error registering uploaded blob file:", error);
+    throw toSafeError(error, "Fehler beim Speichern der hochgeladenen Datei");
   }
 }
 
@@ -524,9 +601,14 @@ export async function uploadFileFromDrive(
       );
     }
 
+    const maxDriveBytes = isBlobStorageConfigured()
+      ? MAX_BLOB_UPLOAD_BYTES
+      : MAX_UPLOAD_BYTES;
+    const maxDriveLabel = isBlobStorageConfigured() ? "50 MB" : "15 MB";
+
     const contentLengthHeader = response.headers.get("content-length");
-    if (contentLengthHeader && Number(contentLengthHeader) > MAX_UPLOAD_BYTES) {
-      throw new UserFacingError(`Die Datei "${fileName}" ist zu groß (maximal 15 MB).`);
+    if (contentLengthHeader && Number(contentLengthHeader) > maxDriveBytes) {
+      throw new UserFacingError(`Die Datei "${fileName}" ist zu groß (maximal ${maxDriveLabel}).`);
     }
 
     // 3. Read and validate buffer
@@ -534,23 +616,23 @@ export async function uploadFileFromDrive(
     if (arrayBuffer.byteLength === 0) {
       throw new UserFacingError(`Die Datei "${fileName}" ist leer.`);
     }
-    if (arrayBuffer.byteLength > MAX_UPLOAD_BYTES) {
-      throw new UserFacingError(`Die Datei "${fileName}" ist zu groß (maximal 15 MB).`);
+    if (arrayBuffer.byteLength > maxDriveBytes) {
+      throw new UserFacingError(`Die Datei "${fileName}" ist zu groß (maximal ${maxDriveLabel}).`);
     }
 
     const buffer = Buffer.from(arrayBuffer);
     const safeName = sanitizeUploadedFileName(fileName);
     const safeMimeType = resolveValidatedMimeType(safeName, buffer, mimeType);
-    const base64 = buffer.toString("base64");
+    const storedContent = await storeFileBuffer(subject.id, safeName, safeMimeType, buffer);
 
-    // 4. Store in database
+    // 4. Store metadata (and blob reference) in database
     const newFile = await prisma.file.create({
       data: {
         subjectId: subject.id,
         name: safeName,
         type,
         mimeType: safeMimeType,
-        base64,
+        base64: storedContent,
       },
     });
 
@@ -584,17 +666,24 @@ export async function deleteFile(subjectId: string, fileId: string) {
       throw new UserFacingError("Fach nicht gefunden oder nicht autorisiert");
     }
 
-    // Bind deletion strictly to both fileId AND subjectId
-    const deleted = await prisma.file.deleteMany({
+    // Fetch file scoped strictly to subjectId so we can also clean up Vercel Blob
+    const existingFile = await prisma.file.findFirst({
       where: {
         id: fileId,
         subjectId: subject.id,
       },
+      select: { id: true, base64: true },
     });
 
-    if (deleted.count === 0) {
+    if (!existingFile) {
       throw new UserFacingError("Datei nicht gefunden oder nicht autorisiert");
     }
+
+    await deleteStoredFiles([existingFile.base64]);
+
+    await prisma.file.delete({
+      where: { id: existingFile.id },
+    });
 
     revalidatePath(`/subjects/${subject.id}`);
     return { success: true };

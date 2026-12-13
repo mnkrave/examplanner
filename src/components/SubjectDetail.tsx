@@ -1,14 +1,23 @@
 "use client";
 
-import React, { useState, useTransition, useEffect } from "react";
+import React, { useState, useTransition, useEffect, useRef, useId } from "react";
 import { 
   ArrowLeft, Upload, FolderUp, Trash2, Sparkles, Loader2, AlertCircle, 
   CheckCircle2, FileText, BookOpen, Layers, ClipboardList, HelpCircle,
-  ChevronDown, ChevronUp, ExternalLink, X
+  ChevronDown, ChevronUp, X, Repeat, RotateCcw, SlidersHorizontal, Undo2, Search
 } from "lucide-react";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
-import { uploadFile, deleteFile, toggleTopicStatus, analyzeSubject, getSubjectDetail, uploadFileFromDrive } from "@/app/actions";
+import { upload as uploadToVercelBlob } from "@vercel/blob/client";
+import {
+  uploadFile,
+  registerUploadedBlobFile,
+  deleteFile,
+  toggleTopicStatus,
+  analyzeSubject,
+  getSubjectDetail,
+  uploadFileFromDrive,
+} from "@/app/actions";
 
 interface FileItem {
   id: string;
@@ -142,6 +151,17 @@ interface SubjectDetailProps {
 }
 
 type FileCategory = "SLIDES" | "EXERCISES" | "EXAMS";
+type TaskItemType = "subtopic" | "exercise" | "exam";
+
+interface RecentCheckToast {
+  key: string;
+  topicId: string;
+  itemType: TaskItemType;
+  itemName: string;
+  prevProgress: number;
+  newProgress: number;
+  target: number;
+}
 
 interface UploadCandidate {
   file: File;
@@ -185,15 +205,36 @@ interface WebkitFileSystemDirectoryEntry extends WebkitFileSystemEntry {
   createReader: () => WebkitFileSystemDirectoryReader;
 }
 
-const MAX_UPLOAD_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_UPLOAD_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB via Vercel Blob client upload
 const MAX_FILES_PER_UPLOAD = 100;
 const MAX_FOLDER_DEPTH = 10;
 const UPLOAD_CONCURRENCY = 3;
 const SUPPORTED_EXTENSIONS = [".pdf", ".txt", ".md"];
+const EXTENSION_TO_MIME: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+};
 const CATEGORY_LABELS: Record<FileCategory, string> = {
   SLIDES: "Vorlesungsfolien",
   EXERCISES: "Übungsaufgaben",
   EXAMS: "Altklausuren",
+};
+
+const inferClientMimeType = (fileName: string): string => {
+  const lower = fileName.toLowerCase();
+  const ext = Object.keys(EXTENSION_TO_MIME).find((e) => lower.endsWith(e));
+  return ext ? EXTENSION_TO_MIME[ext] : "application/octet-stream";
+};
+
+const buildBlobSlug = (displayName: string, originalFileName: string): string => {
+  const lower = originalFileName.toLowerCase();
+  const ext = SUPPORTED_EXTENSIONS.find((e) => lower.endsWith(e)) || ".pdf";
+  const withoutExt = displayName.toLowerCase().endsWith(ext)
+    ? displayName.slice(0, -ext.length)
+    : displayName;
+  const safeBase = withoutExt.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 100) || "dokument";
+  return `${safeBase}${ext}`;
 };
 
 const isIgnoredSystemEntry = (name: string, relativePath?: string): boolean => {
@@ -320,28 +361,287 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
   const [analysisStep, setAnalysisStep] = useState(0); // 0: Idle, 1: Slides, 2: Exercises, 3: Exams, 4: Synthesizer
   const [error, setError] = useState<string | null>(null);
   const [expandedTopics, setExpandedTopics] = useState<Record<string, boolean>>({});
-  const [completedItems, setCompletedItems] = useState<Record<string, boolean>>({});
+  const [taskProgress, setTaskProgress] = useState<Record<string, number>>({});
+  const [taskTargets, setTaskTargets] = useState<Record<string, number>>({});
+  const [recentCheckToast, setRecentCheckToast] = useState<RecentCheckToast | null>(null);
+  const [repeatFilter, setRepeatFilter] = useState<"all" | TaskItemType>("exercise");
+  const [repeatSearch, setRepeatSearch] = useState("");
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const repeatDialogRef = useRef<HTMLDialogElement>(null);
+  const repeatDialogTitleId = useId();
 
   useEffect(() => {
-    const saved = localStorage.getItem(`completed-items-${subject.id}`);
-    if (saved) {
+    const savedTargetsRaw = localStorage.getItem(`task-targets-${subject.id}`);
+    const savedProgressRaw = localStorage.getItem(`task-progress-${subject.id}`);
+    const legacyCompletedRaw = localStorage.getItem(`completed-items-${subject.id}`);
+
+    const parsedTargets: Record<string, number> = {};
+    if (savedTargetsRaw) {
       try {
-        setCompletedItems(JSON.parse(saved));
+        const raw = JSON.parse(savedTargetsRaw);
+        if (raw && typeof raw === "object") {
+          for (const [k, v] of Object.entries(raw)) {
+            const num = Number(v);
+            if (num === 2 || num === 3) {
+              parsedTargets[k] = num;
+            }
+          }
+        }
       } catch (e) {
-        console.error("Failed to parse completed items", e);
+        console.error("Failed to parse task targets", e);
       }
     }
+
+    const parsedProgress: Record<string, number> = {};
+    if (savedProgressRaw) {
+      try {
+        const raw = JSON.parse(savedProgressRaw);
+        if (raw && typeof raw === "object") {
+          for (const [k, v] of Object.entries(raw)) {
+            const num = Number(v);
+            if (Number.isInteger(num) && num > 0) {
+              parsedProgress[k] = Math.min(3, num);
+            }
+          }
+        }
+      } catch (e) {
+        console.error("Failed to parse task progress", e);
+      }
+    }
+
+    // Backwards-compatible migration from legacy boolean completed-items
+    if (legacyCompletedRaw) {
+      try {
+        const legacy = JSON.parse(legacyCompletedRaw);
+        if (legacy && typeof legacy === "object") {
+          for (const [k, v] of Object.entries(legacy)) {
+            if (v === true && !(k in parsedProgress)) {
+              parsedProgress[k] = 1;
+            }
+          }
+        }
+      } catch (e) {
+        console.error("Failed to parse legacy completed items", e);
+      }
+    }
+
+    setTaskTargets(parsedTargets);
+    setTaskProgress(parsedProgress);
   }, [subject.id]);
 
-  const toggleItemCompleted = (topicId: string, itemType: string, itemName: string) => {
-    const key = `${topicId}-${itemType}-${itemName}`;
-    const updated = {
-      ...completedItems,
-      [key]: !completedItems[key]
+  // Progressive enhancement: light-dismiss fallback for browsers without native dialog `closedby` (e.g. Safari)
+  useEffect(() => {
+    const dialog = repeatDialogRef.current;
+    if (!dialog || typeof HTMLDialogElement === "undefined" || "closedBy" in HTMLDialogElement.prototype) {
+      return;
+    }
+
+    const isOutside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
-    setCompletedItems(updated);
-    localStorage.setItem(`completed-items-${subject.id}`, JSON.stringify(updated));
+
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutside && isOutside(e)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    };
+
+    dialog.addEventListener("pointerdown", onPointerDown);
+    dialog.addEventListener("pointerup", onPointerUp);
+    return () => {
+      dialog.removeEventListener("pointerdown", onPointerDown);
+      dialog.removeEventListener("pointerup", onPointerUp);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const persistTaskState = (nextProgress: Record<string, number>, nextTargets: Record<string, number>) => {
+    localStorage.setItem(`task-progress-${subject.id}`, JSON.stringify(nextProgress));
+    localStorage.setItem(`task-targets-${subject.id}`, JSON.stringify(nextTargets));
+
+    // Keep legacy key synced for backwards compatibility
+    const legacyMap: Record<string, boolean> = {};
+    const allKeys = new Set([...Object.keys(nextProgress), ...Object.keys(nextTargets)]);
+    for (const k of allKeys) {
+      const target = nextTargets[k] || 1;
+      const prog = nextProgress[k] || 0;
+      if (prog >= target) {
+        legacyMap[k] = true;
+      }
+    }
+    localStorage.setItem(`completed-items-${subject.id}`, JSON.stringify(legacyMap));
   };
+
+  const getTaskKey = (topicId: string, itemType: TaskItemType, itemName: string) =>
+    `${topicId}-${itemType}-${itemName}`;
+
+  const getTaskTarget = (key: string): number => {
+    const t = taskTargets[key] || 1;
+    return Math.min(3, Math.max(1, t));
+  };
+
+  const getTaskProgress = (key: string): number => {
+    const target = getTaskTarget(key);
+    const p = taskProgress[key] || 0;
+    return Math.min(target, Math.max(0, p));
+  };
+
+  const isTaskFullyDone = (key: string): boolean => getTaskProgress(key) >= getTaskTarget(key);
+
+  const scheduleToastDismiss = () => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      setRecentCheckToast(null);
+    }, 6500);
+  };
+
+  const handleCheckboxClick = (
+    topicId: string,
+    itemType: TaskItemType,
+    itemName: string,
+    boxIndex?: number
+  ) => {
+    const key = getTaskKey(topicId, itemType, itemName);
+    const target = getTaskTarget(key);
+    const prevProgress = getTaskProgress(key);
+
+    let newProgress: number;
+    if (typeof boxIndex === "number") {
+      newProgress = boxIndex < prevProgress ? boxIndex : boxIndex + 1;
+    } else {
+      newProgress = prevProgress >= target ? 0 : prevProgress + 1;
+    }
+
+    const updatedProgress = { ...taskProgress };
+    if (newProgress <= 0) {
+      delete updatedProgress[key];
+    } else {
+      updatedProgress[key] = newProgress;
+    }
+
+    setTaskProgress(updatedProgress);
+    persistTaskState(updatedProgress, taskTargets);
+
+    // When a task reaches completion (e.g. 1/1), offer instant 1-click activation of an additional checkbox
+    if (newProgress === target && newProgress > prevProgress && target < 3) {
+      setRecentCheckToast({
+        key,
+        topicId,
+        itemType,
+        itemName,
+        prevProgress,
+        newProgress,
+        target,
+      });
+      scheduleToastDismiss();
+    } else if (recentCheckToast?.key === key) {
+      setRecentCheckToast(null);
+    }
+  };
+
+  const setTaskTargetCount = (key: string, newTarget: 1 | 2 | 3) => {
+    const updatedTargets = { ...taskTargets };
+    if (newTarget === 1) {
+      delete updatedTargets[key];
+    } else {
+      updatedTargets[key] = newTarget;
+    }
+
+    const updatedProgress = { ...taskProgress };
+    if ((updatedProgress[key] || 0) > newTarget) {
+      updatedProgress[key] = newTarget;
+    }
+
+    setTaskTargets(updatedTargets);
+    setTaskProgress(updatedProgress);
+    persistTaskState(updatedProgress, updatedTargets);
+  };
+
+  const toggleRepeatTarget = (topicId: string, itemType: TaskItemType, itemName: string) => {
+    const key = getTaskKey(topicId, itemType, itemName);
+    const currentTarget = getTaskTarget(key);
+    const nextTarget: 1 | 2 = currentTarget === 1 ? 2 : 1;
+    setTaskTargetCount(key, nextTarget);
+    if (recentCheckToast?.key === key) {
+      setRecentCheckToast(null);
+    }
+  };
+
+  const handleActivateNextCheckboxFromToast = () => {
+    if (!recentCheckToast) return;
+    const nextTarget = Math.min(3, recentCheckToast.target + 1) as 2 | 3;
+    setTaskTargetCount(recentCheckToast.key, nextTarget);
+    setRecentCheckToast(null);
+  };
+
+  const handleUndoFromToast = () => {
+    if (!recentCheckToast) return;
+    const updatedProgress = { ...taskProgress };
+    if (recentCheckToast.prevProgress <= 0) {
+      delete updatedProgress[recentCheckToast.key];
+    } else {
+      updatedProgress[recentCheckToast.key] = recentCheckToast.prevProgress;
+    }
+    setTaskProgress(updatedProgress);
+    persistTaskState(updatedProgress, taskTargets);
+    setRecentCheckToast(null);
+  };
+
+  const setBulkTaskTargets = (filter: "all" | TaskItemType, newTarget: 1 | 2 | 3) => {
+    const updatedTargets = { ...taskTargets };
+    const updatedProgress = { ...taskProgress };
+
+    const applyForKey = (key: string) => {
+      if (newTarget === 1) {
+        delete updatedTargets[key];
+      } else {
+        updatedTargets[key] = newTarget;
+      }
+      if ((updatedProgress[key] || 0) > newTarget) {
+        updatedProgress[key] = newTarget;
+      }
+    };
+
+    subject.topics.forEach((topic) => {
+      if (filter === "all" || filter === "subtopic") {
+        topic.subtopics.forEach((sub) => applyForKey(getTaskKey(topic.id, "subtopic", sub.name)));
+      }
+      if (filter === "all" || filter === "exercise") {
+        topic.exercises.forEach((ex) => applyForKey(getTaskKey(topic.id, "exercise", ex.name)));
+      }
+      if (filter === "all" || filter === "exam") {
+        topic.exams.forEach((exam) => applyForKey(getTaskKey(topic.id, "exam", exam.name)));
+      }
+    });
+
+    setTaskTargets(updatedTargets);
+    setTaskProgress(updatedProgress);
+    persistTaskState(updatedProgress, updatedTargets);
+  };
+
+  const openRepeatDialog = () => {
+    const hasExercises = subject.topics.some((t) => t.exercises.length > 0);
+    setRepeatFilter(hasExercises ? "exercise" : "all");
+    setRepeatSearch("");
+    repeatDialogRef.current?.showModal();
+  };
+
+  const multiRepeatCount = Object.values(taskTargets).filter((t) => t > 1).length;
 
   const [isPending, startTransition] = useTransition();
 
@@ -357,67 +657,251 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
   const exercisesFiles = subject.files.filter(f => f.type === "EXERCISES");
   const examsFiles = subject.files.filter(f => f.type === "EXAMS");
 
-  // Compute unchecked tasks
+  // Compute unchecked tasks (remains open until progress >= target)
   interface UncheckedTask {
     topicId: string;
     topicName: string;
-    type: "subtopic" | "exercise" | "exam";
+    type: TaskItemType;
     name: string;
     details: string;
   }
 
   const uncheckedTasks: UncheckedTask[] = [];
-  subject.topics.forEach(topic => {
-    topic.subtopics.forEach(sub => {
-      const key = `${topic.id}-subtopic-${sub.name}`;
-      if (!completedItems[key]) {
+  subject.topics.forEach((topic) => {
+    topic.subtopics.forEach((sub) => {
+      const key = getTaskKey(topic.id, "subtopic", sub.name);
+      if (!isTaskFullyDone(key)) {
         uncheckedTasks.push({
           topicId: topic.id,
           topicName: topic.name,
           type: "subtopic",
           name: sub.name,
-          details: sub.details
+          details: sub.details,
         });
       }
     });
-    topic.exercises.forEach(ex => {
-      const key = `${topic.id}-exercise-${ex.name}`;
-      if (!completedItems[key]) {
+    topic.exercises.forEach((ex) => {
+      const key = getTaskKey(topic.id, "exercise", ex.name);
+      if (!isTaskFullyDone(key)) {
         uncheckedTasks.push({
           topicId: topic.id,
           topicName: topic.name,
           type: "exercise",
           name: ex.name,
-          details: ex.details
+          details: ex.details,
         });
       }
     });
-    topic.exams.forEach(exam => {
-      const key = `${topic.id}-exam-${exam.name}`;
-      if (!completedItems[key]) {
+    topic.exams.forEach((exam) => {
+      const key = getTaskKey(topic.id, "exam", exam.name);
+      if (!isTaskFullyDone(key)) {
         uncheckedTasks.push({
           topicId: topic.id,
           topicName: topic.name,
           type: "exam",
           name: exam.name,
-          details: exam.details
+          details: exam.details,
         });
       }
     });
   });
 
-  const topicsWithTodo = subject.topics.map(topic => {
-    const subtopics = topic.subtopics.filter(sub => !completedItems[`${topic.id}-subtopic-${sub.name}`]);
-    const exercises = topic.exercises.filter(ex => !completedItems[`${topic.id}-exercise-${ex.name}`]);
-    const exams = topic.exams.filter(exam => !completedItems[`${topic.id}-exam-${exam.name}`]);
-    return {
-      ...topic,
-      subtopics,
-      exercises,
-      exams,
-      hasTodo: subtopics.length > 0 || exercises.length > 0 || exams.length > 0
-    };
-  }).filter(t => t.hasTodo);
+  const topicsWithTodo = subject.topics
+    .map((topic) => {
+      const subtopics = topic.subtopics.filter(
+        (sub) => !isTaskFullyDone(getTaskKey(topic.id, "subtopic", sub.name))
+      );
+      const exercises = topic.exercises.filter(
+        (ex) => !isTaskFullyDone(getTaskKey(topic.id, "exercise", ex.name))
+      );
+      const exams = topic.exams.filter(
+        (exam) => !isTaskFullyDone(getTaskKey(topic.id, "exam", exam.name))
+      );
+      return {
+        ...topic,
+        subtopics,
+        exercises,
+        exams,
+        hasTodo: subtopics.length > 0 || exercises.length > 0 || exams.length > 0,
+      };
+    })
+    .filter((t) => t.hasTodo);
+
+  const renderTaskRow = (
+    topic: TopicItem,
+    itemType: TaskItemType,
+    item: { name: string; details: string; type?: "APPLICATION" | "ROTE_LEARNING" | null },
+    idx: number
+  ) => {
+    const key = getTaskKey(topic.id, itemType, item.name);
+    const target = getTaskTarget(key);
+    const progress = getTaskProgress(key);
+    const isFullyDone = progress >= target;
+    const sourceType: FileCategory =
+      itemType === "subtopic" ? "SLIDES" : itemType === "exercise" ? "EXERCISES" : "EXAMS";
+    const link = getLinkForType(topic.sources, sourceType, item.details);
+
+    const accentChecked =
+      itemType === "subtopic"
+        ? "bg-blue-500 border-blue-500 text-slate-950 shadow-[0_0_8px_rgba(59,130,246,0.3)]"
+        : itemType === "exercise"
+        ? "bg-indigo-500 border-indigo-500 text-slate-950 shadow-[0_0_8px_rgba(99,102,241,0.3)]"
+        : "bg-purple-500 border-purple-500 text-slate-950 shadow-[0_0_8px_rgba(168,85,247,0.3)]";
+
+    const linkHoverClass =
+      itemType === "subtopic"
+        ? "group-hover/link:text-blue-400"
+        : itemType === "exercise"
+        ? "group-hover/link:text-indigo-400"
+        : "group-hover/link:text-purple-400";
+
+    const titleContent = (
+      <>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className={`font-medium transition-all ${
+              link ? `${linkHoverClass} group-hover/link:underline` : "group-hover:text-slate-200"
+            } ${
+              isFullyDone
+                ? "text-slate-500 line-through decoration-slate-600"
+                : "text-slate-300"
+            }`}
+          >
+            {item.name}
+          </span>
+          {target > 1 && (
+            <span
+              className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold tracking-wide border ${
+                isFullyDone
+                  ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400"
+                  : progress > 0
+                  ? "bg-amber-500/15 border-amber-500/30 text-amber-300"
+                  : "bg-indigo-500/10 border-indigo-500/25 text-indigo-300"
+              }`}
+              title={`${progress} von ${target} Durchgängen erledigt`}
+            >
+              {progress}/{target}
+            </span>
+          )}
+          {itemType === "exam" && item.type && (
+            <span
+              className={`inline-flex items-center px-1.5 py-0.5 rounded text-[8px] font-semibold tracking-wide border uppercase transition-all shadow-sm ${
+                item.type === "APPLICATION"
+                  ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.2)]"
+                  : "bg-amber-500/10 border-amber-500/20 text-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.2)]"
+              } ${isFullyDone ? "opacity-40" : ""}`}
+            >
+              {item.type === "APPLICATION" ? "Anwendung" : "Auswendiglernen"}
+            </span>
+          )}
+        </div>
+        {item.details && (
+          <span
+            className={`block text-[10px] mt-0.5 transition-all ${
+              isFullyDone
+                ? "text-slate-600"
+                : link
+                ? "text-slate-500 group-hover/link:text-slate-400"
+                : "text-slate-500"
+            }`}
+          >
+            {item.details}
+          </span>
+        )}
+      </>
+    );
+
+    return (
+      <li key={idx} className="flex items-start gap-2 text-xs leading-relaxed group">
+        {/* 1, 2, or 3 checkboxes side-by-side */}
+        <div className="mt-0.5 flex items-center gap-1 shrink-0">
+          {Array.from({ length: target }).map((_, boxIdx) => {
+            const isBoxChecked = boxIdx < progress;
+            return (
+              <button
+                key={boxIdx}
+                type="button"
+                role="checkbox"
+                aria-checked={isBoxChecked}
+                aria-label={`${item.name} – Durchgang ${boxIdx + 1} von ${target}`}
+                title={
+                  target > 1
+                    ? `Durchgang ${boxIdx + 1} von ${target}`
+                    : isBoxChecked
+                    ? "Als offen markieren"
+                    : "Als erledigt abhaken"
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCheckboxClick(topic.id, itemType, item.name, boxIdx);
+                }}
+                className={`w-4 h-4 rounded border flex items-center justify-center transition-all cursor-pointer ${
+                  isBoxChecked
+                    ? accentChecked
+                    : "border-slate-700 bg-slate-950/60 hover:border-slate-500 text-transparent"
+                }`}
+              >
+                <svg className="w-2.5 h-2.5 stroke-current stroke-[3] fill-none" viewBox="0 0 24 24">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Task Label / Deep Link */}
+        {link ? (
+          <a
+            href={link}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className="select-none flex-grow min-w-0 block group/link"
+          >
+            {titleContent}
+          </a>
+        ) : (
+          <div
+            onClick={() => handleCheckboxClick(topic.id, itemType, item.name)}
+            className="cursor-pointer select-none flex-grow min-w-0"
+          >
+            {titleContent}
+          </div>
+        )}
+
+        {/* Inline 2nd Checkbox Quick Toggle */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleRepeatTarget(topic.id, itemType, item.name);
+          }}
+          title={
+            target === 1
+              ? isFullyDone
+                ? "Nochmal machen – 2. Checkbox aktivieren"
+                : "Auf 2× setzen (2. Checkbox aktivieren)"
+              : `Wiederholung (${target}×) auf 1× zurücksetzen`
+          }
+          aria-label={
+            target === 1
+              ? `2. Checkbox für ${item.name} aktivieren`
+              : `Wiederholung für ${item.name} auf 1× zurücksetzen`
+          }
+          className={`mt-0.5 shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border text-[9px] font-bold transition-all cursor-pointer ${
+            target > 1
+              ? "bg-indigo-500/15 border-indigo-500/30 text-indigo-300 hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-300"
+              : isFullyDone
+              ? "bg-slate-900/90 border-indigo-500/30 text-indigo-300 hover:bg-indigo-500/20"
+              : "opacity-40 group-hover:opacity-100 focus-visible:opacity-100 bg-slate-950/60 border-slate-800 text-slate-400 hover:border-indigo-500/40 hover:text-indigo-300"
+          }`}
+        >
+          <RotateCcw size={9} />
+          <span>{target > 1 ? `${target}×` : isFullyDone ? "+2." : "2×"}</span>
+        </button>
+      </li>
+    );
+  };
 
   // Upload multiple files (from multi-file picker, folder picker, or drag & drop)
   const uploadFileCandidates = async (candidates: UploadCandidate[], type: FileCategory) => {
@@ -460,7 +944,7 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
       skipNotes.push(`${unsupportedCount} nicht unterstützt (nur PDF, TXT, MD)`);
     }
     if (oversizedCount > 0) {
-      skipNotes.push(`${oversizedCount} zu groß (> 15 MB)`);
+      skipNotes.push(`${oversizedCount} zu groß (> 50 MB)`);
     }
     if (emptyCount > 0) {
       skipNotes.push(`${emptyCount} leer`);
@@ -507,13 +991,40 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
         });
 
         try {
-          const formData = new FormData();
-          formData.append("subjectId", subject.id);
-          formData.append("type", type);
-          formData.append("file", item.file);
-          formData.append("displayName", item.displayName);
+          let newFile: FileItem;
+          const contentType = inferClientMimeType(item.file.name);
+          const blobPathname = `subjects/${subject.id}/${buildBlobSlug(item.displayName, item.file.name)}`;
 
-          const newFile = await uploadFile(formData);
+          try {
+            // Primary path: direct browser-to-Private-Vercel-Blob upload (bypasses 4.5 MB Serverless limit)
+            const blob = await uploadToVercelBlob(blobPathname, item.file, {
+              access: "private",
+              handleUploadUrl: "/api/files/upload",
+              clientPayload: JSON.stringify({ subjectId: subject.id, type }),
+              contentType,
+              multipart: item.file.size > 4 * 1024 * 1024,
+            });
+
+            newFile = await registerUploadedBlobFile({
+              subjectId: subject.id,
+              type,
+              displayName: item.displayName,
+              blobPathname: blob.pathname,
+            });
+          } catch (blobErr) {
+            const msg = blobErr instanceof Error ? blobErr.message : String(blobErr);
+            if (!msg.includes("BLOB_NOT_CONFIGURED")) {
+              throw blobErr;
+            }
+            // Fallback for local/Docker environments without Vercel Blob configured
+            const formData = new FormData();
+            formData.append("subjectId", subject.id);
+            formData.append("type", type);
+            formData.append("file", item.file);
+            formData.append("displayName", item.displayName);
+            newFile = await uploadFile(formData);
+          }
+
           uploadedCount++;
           setSubject((prev) => ({
             ...prev,
@@ -1083,6 +1594,24 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
             </div>
           ) : (
             <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-1">
+                <p className="text-xs text-slate-500">
+                  Tipp: Mit <span className="text-indigo-300 font-semibold">2×</span> neben einer Aufgabe aktivierst du direkt eine 2. Checkbox zum Wiederholen.
+                </p>
+                <button
+                  type="button"
+                  onClick={openRepeatDialog}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/40 text-slate-200 text-xs font-semibold transition-all cursor-pointer"
+                >
+                  <SlidersHorizontal size={14} className="text-indigo-400" />
+                  <span>Wiederholungen verwalten</span>
+                  {multiRepeatCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-[10px] font-bold">
+                      {multiRepeatCount}
+                    </span>
+                  )}
+                </button>
+              </div>
               {subject.topics.map((topic) => {
                 const isExpanded = expandedTopics[topic.id];
                 return (
@@ -1185,64 +1714,9 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
                               <p className="text-xs text-slate-655 italic">Keine Unterthemen gelistet</p>
                             ) : (
                               <ul className="space-y-2.5">
-                                {topic.subtopics.map((sub, idx) => {
-                                  const isChecked = !!completedItems[`${topic.id}-subtopic-${sub.name}`];
-                                  const link = getLinkForType(topic.sources, "SLIDES", sub.details);
-                                  return (
-                                    <li key={idx} className="flex items-start gap-2 text-xs leading-relaxed group">
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleItemCompleted(topic.id, "subtopic", sub.name)}
-                                        className={`mt-0.5 flex-shrink-0 w-4 h-4 rounded border flex items-center justify-center transition-all cursor-pointer ${
-                                          isChecked
-                                            ? "bg-blue-500 border-blue-500 text-slate-950 shadow-[0_0_8px_rgba(59,130,246,0.3)]"
-                                            : "border-slate-800 bg-slate-950/50 hover:border-slate-700 text-transparent"
-                                        }`}
-                                      >
-                                        <svg className="w-2.5 h-2.5 stroke-current stroke-[3] fill-none" viewBox="0 0 24 24">
-                                          <polyline points="20 6 9 17 4 12" />
-                                        </svg>
-                                      </button>
-                                      {link ? (
-                                        <a
-                                          href={link}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          onClick={(e) => e.stopPropagation()}
-                                          className="select-none flex-grow block group/link"
-                                        >
-                                          <span className={`font-medium transition-all group-hover/link:text-blue-400 group-hover/link:underline ${
-                                            isChecked ? "text-slate-500 line-through decoration-slate-600" : "text-slate-300"
-                                          }`}>
-                                            {sub.name}
-                                          </span>
-                                          {sub.details && (
-                                            <span className={`block text-[10px] mt-0.5 transition-all ${
-                                              isChecked ? "text-slate-600" : "text-slate-500 group-hover/link:text-slate-400"
-                                            }`}>
-                                              {sub.details}
-                                            </span>
-                                          )}
-                                        </a>
-                                      ) : (
-                                        <div onClick={() => toggleItemCompleted(topic.id, "subtopic", sub.name)} className="cursor-pointer select-none flex-grow">
-                                          <span className={`font-medium transition-all ${
-                                            isChecked ? "text-slate-500 line-through decoration-slate-600" : "text-slate-300 group-hover:text-slate-200"
-                                          }`}>
-                                            {sub.name}
-                                          </span>
-                                          {sub.details && (
-                                            <span className={`block text-[10px] mt-0.5 transition-all ${
-                                              isChecked ? "text-slate-600" : "text-slate-500"
-                                            }`}>
-                                              {sub.details}
-                                            </span>
-                                          )}
-                                        </div>
-                                      )}
-                                    </li>
-                                  );
-                                })}
+                                {topic.subtopics.map((sub, idx) =>
+                                  renderTaskRow(topic, "subtopic", sub, idx)
+                                )}
                               </ul>
                             )}
                           </div>
@@ -1256,64 +1730,9 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
                               <p className="text-xs text-slate-655 italic">Keine Übungsaufgaben gelistet</p>
                             ) : (
                               <ul className="space-y-2.5">
-                                {topic.exercises.map((ex, idx) => {
-                                  const isChecked = !!completedItems[`${topic.id}-exercise-${ex.name}`];
-                                  const link = getLinkForType(topic.sources, "EXERCISES", ex.details);
-                                  return (
-                                    <li key={idx} className="flex items-start gap-2 text-xs leading-relaxed group">
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleItemCompleted(topic.id, "exercise", ex.name)}
-                                        className={`mt-0.5 flex-shrink-0 w-4 h-4 rounded border flex items-center justify-center transition-all cursor-pointer ${
-                                          isChecked
-                                            ? "bg-indigo-500 border-indigo-500 text-slate-950 shadow-[0_0_8px_rgba(99,102,241,0.3)]"
-                                            : "border-slate-800 bg-slate-950/50 hover:border-slate-700 text-transparent"
-                                        }`}
-                                      >
-                                        <svg className="w-2.5 h-2.5 stroke-current stroke-[3] fill-none" viewBox="0 0 24 24">
-                                          <polyline points="20 6 9 17 4 12" />
-                                        </svg>
-                                      </button>
-                                      {link ? (
-                                        <a
-                                          href={link}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          onClick={(e) => e.stopPropagation()}
-                                          className="select-none flex-grow block group/link"
-                                        >
-                                          <span className={`font-medium transition-all group-hover/link:text-indigo-400 group-hover/link:underline ${
-                                            isChecked ? "text-slate-500 line-through decoration-slate-600" : "text-slate-300"
-                                          }`}>
-                                            {ex.name}
-                                          </span>
-                                          {ex.details && (
-                                            <span className={`block text-[10px] mt-0.5 transition-all ${
-                                              isChecked ? "text-slate-600" : "text-slate-500 group-hover/link:text-slate-400"
-                                            }`}>
-                                              {ex.details}
-                                            </span>
-                                          )}
-                                        </a>
-                                      ) : (
-                                        <div onClick={() => toggleItemCompleted(topic.id, "exercise", ex.name)} className="cursor-pointer select-none flex-grow">
-                                          <span className={`font-medium transition-all ${
-                                            isChecked ? "text-slate-500 line-through decoration-slate-600" : "text-slate-300 group-hover:text-slate-200"
-                                          }`}>
-                                            {ex.name}
-                                          </span>
-                                          {ex.details && (
-                                            <span className={`block text-[10px] mt-0.5 transition-all ${
-                                              isChecked ? "text-slate-600" : "text-slate-500"
-                                            }`}>
-                                              {ex.details}
-                                            </span>
-                                          )}
-                                        </div>
-                                      )}
-                                    </li>
-                                  );
-                                })}
+                                {topic.exercises.map((ex, idx) =>
+                                  renderTaskRow(topic, "exercise", ex, idx)
+                                )}
                               </ul>
                             )}
                           </div>
@@ -1327,86 +1746,9 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
                               <p className="text-xs text-slate-655 italic">Keine Klausuraufgaben gelistet</p>
                             ) : (
                               <ul className="space-y-2.5">
-                                {topic.exams.map((exam, idx) => {
-                                  const isChecked = !!completedItems[`${topic.id}-exam-${exam.name}`];
-                                  const link = getLinkForType(topic.sources, "EXAMS", exam.details);
-                                  return (
-                                    <li key={idx} className="flex items-start gap-2 text-xs leading-relaxed group">
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleItemCompleted(topic.id, "exam", exam.name)}
-                                        className={`mt-0.5 flex-shrink-0 w-4 h-4 rounded border flex items-center justify-center transition-all cursor-pointer ${
-                                          isChecked
-                                            ? "bg-purple-500 border-purple-500 text-slate-950 shadow-[0_0_8px_rgba(168,85,247,0.3)]"
-                                            : "border-slate-800 bg-slate-950/50 hover:border-slate-700 text-transparent"
-                                        }`}
-                                      >
-                                        <svg className="w-2.5 h-2.5 stroke-current stroke-[3] fill-none" viewBox="0 0 24 24">
-                                          <polyline points="20 6 9 17 4 12" />
-                                        </svg>
-                                      </button>
-                                      {link ? (
-                                        <a
-                                          href={link}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          onClick={(e) => e.stopPropagation()}
-                                          className="select-none flex-grow block group/link"
-                                        >
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className={`font-medium transition-all group-hover/link:text-purple-400 group-hover/link:underline ${
-                                              isChecked ? "text-slate-500 line-through decoration-slate-600" : "text-slate-300"
-                                            }`}>
-                                              {exam.name}
-                                            </span>
-                                            {exam.type && (
-                                              <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[8px] font-semibold tracking-wide border uppercase transition-all shadow-sm ${
-                                                exam.type === "APPLICATION"
-                                                  ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.2)]"
-                                                  : "bg-amber-500/10 border-amber-500/20 text-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.2)]"
-                                              } ${isChecked ? "opacity-40" : ""}`}>
-                                                {exam.type === "APPLICATION" ? "Anwendung" : "Auswendiglernen"}
-                                              </span>
-                                            )}
-                                          </div>
-                                          {exam.details && (
-                                            <span className={`block text-[10px] mt-0.5 transition-all ${
-                                              isChecked ? "text-slate-600" : "text-slate-500 group-hover/link:text-slate-400"
-                                            }`}>
-                                              {exam.details}
-                                            </span>
-                                          )}
-                                        </a>
-                                      ) : (
-                                        <div onClick={() => toggleItemCompleted(topic.id, "exam", exam.name)} className="cursor-pointer select-none flex-grow">
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className={`font-medium transition-all ${
-                                              isChecked ? "text-slate-500 line-through decoration-slate-600" : "text-slate-300 group-hover:text-slate-200"
-                                            }`}>
-                                              {exam.name}
-                                            </span>
-                                            {exam.type && (
-                                              <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[8px] font-semibold tracking-wide border uppercase transition-all shadow-sm ${
-                                                exam.type === "APPLICATION"
-                                                  ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.2)]"
-                                                  : "bg-amber-500/10 border-amber-500/20 text-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.2)]"
-                                              } ${isChecked ? "opacity-40" : ""}`}>
-                                                {exam.type === "APPLICATION" ? "Anwendung" : "Auswendiglernen"}
-                                              </span>
-                                            )}
-                                          </div>
-                                          {exam.details && (
-                                            <span className={`block text-[10px] mt-0.5 transition-all ${
-                                              isChecked ? "text-slate-600" : "text-slate-500"
-                                            }`}>
-                                              {exam.details}
-                                            </span>
-                                          )}
-                                        </div>
-                                      )}
-                                    </li>
-                                  );
-                                })}
+                                {topic.exams.map((exam, idx) =>
+                                  renderTaskRow(topic, "exam", exam, idx)
+                                )}
                               </ul>
                             )}
                           </div>
@@ -1432,13 +1774,36 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
               <p className="text-slate-500 mt-2 max-w-sm mx-auto">
                 Hervorragende Arbeit! Du hast alle Themen, Übungsaufgaben und Klausurfragen für dieses Fach durchgearbeitet.
               </p>
+              {subject.topics.length > 0 && (
+                <button
+                  type="button"
+                  onClick={openRepeatDialog}
+                  className="mt-6 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/40 text-slate-200 text-xs font-semibold transition-all cursor-pointer"
+                >
+                  <Repeat size={14} className="text-indigo-400" />
+                  <span>Wiederholungen (2× / 3×) verwalten</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-6">
-              <div className="glass-card p-4 rounded-xl flex items-center justify-between border border-blue-500/10 bg-blue-500/5">
+              <div className="glass-card p-4 rounded-xl flex flex-wrap items-center justify-between gap-3 border border-blue-500/10 bg-blue-500/5">
                 <span className="text-sm text-slate-300">
                   Du hast noch <span className="font-bold text-blue-400">{uncheckedTasks.length}</span> offene Aufgaben.
                 </span>
+                <button
+                  type="button"
+                  onClick={openRepeatDialog}
+                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/40 text-slate-200 text-xs font-semibold transition-all cursor-pointer"
+                >
+                  <SlidersHorizontal size={13} className="text-indigo-400" />
+                  <span>Wiederholungen verwalten</span>
+                  {multiRepeatCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-[10px] font-bold">
+                      {multiRepeatCount}
+                    </span>
+                  )}
+                </button>
               </div>
               
               {topicsWithTodo.map((topic) => (
@@ -1458,51 +1823,9 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
                           <BookOpen size={14} /> Theorie & Folien
                         </h5>
                         <ul className="space-y-2.5">
-                          {topic.subtopics.map((sub, idx) => {
-                            const link = getLinkForType(topic.sources, "SLIDES", sub.details);
-                            return (
-                              <li key={idx} className="flex items-start gap-2 text-xs leading-relaxed group">
-                                <button
-                                  type="button"
-                                  onClick={() => toggleItemCompleted(topic.id, "subtopic", sub.name)}
-                                  className="mt-0.5 flex-shrink-0 w-4 h-4 rounded border border-slate-800 bg-slate-950/50 hover:border-slate-700 text-transparent flex items-center justify-center transition-all cursor-pointer"
-                                >
-                                  <svg className="w-2.5 h-2.5 stroke-current stroke-[3] fill-none" viewBox="0 0 24 24">
-                                    <polyline points="20 6 9 17 4 12" />
-                                  </svg>
-                                </button>
-                                {link ? (
-                                  <a
-                                    href={link}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="select-none flex-grow block group/link"
-                                  >
-                                    <span className="font-medium text-slate-300 transition-all group-hover/link:text-blue-400 group-hover/link:underline">
-                                      {sub.name}
-                                    </span>
-                                    {sub.details && (
-                                      <span className="block text-[10px] mt-0.5 text-slate-500 group-hover/link:text-slate-400 transition-all">
-                                        {sub.details}
-                                      </span>
-                                    )}
-                                  </a>
-                                ) : (
-                                  <div onClick={() => toggleItemCompleted(topic.id, "subtopic", sub.name)} className="cursor-pointer select-none flex-grow">
-                                    <span className="font-medium text-slate-300 group-hover:text-slate-200 transition-all">
-                                      {sub.name}
-                                    </span>
-                                    {sub.details && (
-                                      <span className="block text-[10px] mt-0.5 text-slate-500 transition-all">
-                                        {sub.details}
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
-                              </li>
-                            );
-                          })}
+                          {topic.subtopics.map((sub, idx) =>
+                            renderTaskRow(topic, "subtopic", sub, idx)
+                          )}
                         </ul>
                       </div>
                     )}
@@ -1514,51 +1837,9 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
                           <ClipboardList size={14} /> Übungsaufgaben
                         </h5>
                         <ul className="space-y-2.5">
-                          {topic.exercises.map((ex, idx) => {
-                            const link = getLinkForType(topic.sources, "EXERCISES", ex.details);
-                            return (
-                              <li key={idx} className="flex items-start gap-2 text-xs leading-relaxed group">
-                                <button
-                                  type="button"
-                                  onClick={() => toggleItemCompleted(topic.id, "exercise", ex.name)}
-                                  className="mt-0.5 flex-shrink-0 w-4 h-4 rounded border border-slate-800 bg-slate-950/50 hover:border-slate-700 text-transparent flex items-center justify-center transition-all cursor-pointer"
-                                >
-                                  <svg className="w-2.5 h-2.5 stroke-current stroke-[3] fill-none" viewBox="0 0 24 24">
-                                    <polyline points="20 6 9 17 4 12" />
-                                  </svg>
-                                </button>
-                                {link ? (
-                                  <a
-                                    href={link}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="select-none flex-grow block group/link"
-                                  >
-                                    <span className="font-medium text-slate-300 transition-all group-hover/link:text-indigo-400 group-hover/link:underline">
-                                      {ex.name}
-                                    </span>
-                                    {ex.details && (
-                                      <span className="block text-[10px] mt-0.5 text-slate-500 group-hover/link:text-slate-400 transition-all">
-                                        {ex.details}
-                                      </span>
-                                    )}
-                                  </a>
-                                ) : (
-                                  <div onClick={() => toggleItemCompleted(topic.id, "exercise", ex.name)} className="cursor-pointer select-none flex-grow">
-                                    <span className="font-medium text-slate-300 group-hover:text-slate-200 transition-all">
-                                      {ex.name}
-                                    </span>
-                                    {ex.details && (
-                                      <span className="block text-[10px] mt-0.5 text-slate-500 transition-all">
-                                        {ex.details}
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
-                              </li>
-                            );
-                          })}
+                          {topic.exercises.map((ex, idx) =>
+                            renderTaskRow(topic, "exercise", ex, idx)
+                          )}
                         </ul>
                       </div>
                     )}
@@ -1570,73 +1851,9 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
                           <HelpCircle size={14} /> Klausurfragen
                         </h5>
                         <ul className="space-y-2.5">
-                          {topic.exams.map((exam, idx) => {
-                            const link = getLinkForType(topic.sources, "EXAMS", exam.details);
-                            return (
-                              <li key={idx} className="flex items-start gap-2 text-xs leading-relaxed group">
-                                <button
-                                  type="button"
-                                  onClick={() => toggleItemCompleted(topic.id, "exam", exam.name)}
-                                  className="mt-0.5 flex-shrink-0 w-4 h-4 rounded border border-slate-800 bg-slate-950/50 hover:border-slate-700 text-transparent flex items-center justify-center transition-all cursor-pointer"
-                                >
-                                  <svg className="w-2.5 h-2.5 stroke-current stroke-[3] fill-none" viewBox="0 0 24 24">
-                                    <polyline points="20 6 9 17 4 12" />
-                                  </svg>
-                                </button>
-                                {link ? (
-                                  <a
-                                    href={link}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="select-none flex-grow block group/link"
-                                  >
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span className="font-medium text-slate-300 transition-all group-hover/link:text-purple-400 group-hover/link:underline">
-                                        {exam.name}
-                                      </span>
-                                      {exam.type && (
-                                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[8px] font-semibold tracking-wide border uppercase transition-all shadow-sm ${
-                                          exam.type === "APPLICATION"
-                                            ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.2)]"
-                                            : "bg-amber-500/10 border-amber-500/20 text-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.2)]"
-                                        }`}>
-                                          {exam.type === "APPLICATION" ? "Anwendung" : "Auswendiglernen"}
-                                        </span>
-                                      )}
-                                    </div>
-                                    {exam.details && (
-                                      <span className="block text-[10px] mt-0.5 text-slate-500 group-hover/link:text-slate-400 transition-all">
-                                        {exam.details}
-                                      </span>
-                                    )}
-                                  </a>
-                                ) : (
-                                  <div onClick={() => toggleItemCompleted(topic.id, "exam", exam.name)} className="cursor-pointer select-none flex-grow">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span className="font-medium text-slate-300 group-hover:text-slate-200 transition-all">
-                                        {exam.name}
-                                      </span>
-                                      {exam.type && (
-                                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[8px] font-semibold tracking-wide border uppercase transition-all shadow-sm ${
-                                          exam.type === "APPLICATION"
-                                            ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.2)]"
-                                            : "bg-amber-500/10 border-amber-500/20 text-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.2)]"
-                                        }`}>
-                                          {exam.type === "APPLICATION" ? "Anwendung" : "Auswendiglernen"}
-                                        </span>
-                                      )}
-                                    </div>
-                                    {exam.details && (
-                                      <span className="block text-[10px] mt-0.5 text-slate-500 transition-all">
-                                        {exam.details}
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
-                              </li>
-                            );
-                          })}
+                          {topic.exams.map((exam, idx) =>
+                            renderTaskRow(topic, "exam", exam, idx)
+                          )}
                         </ul>
                       </div>
                     )}
@@ -1871,6 +2088,320 @@ export default function SubjectDetail({ subject: initialSubject }: SubjectDetail
           </div>
         </div>
       )}
+
+      {/* QUICK REPEAT TOAST RIGHT AFTER CHECKING OFF */}
+      {recentCheckToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-40 max-w-md w-[calc(100vw-2.5rem)] glass-panel rounded-2xl border border-indigo-500/30 bg-slate-950/95 p-4 shadow-[0_18px_45px_rgba(0,0,0,0.6)] animate-slide-up"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <CheckCircle2 size={18} className="text-emerald-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-100 truncate" title={recentCheckToast.itemName}>
+                  {recentCheckToast.itemName}
+                </p>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Abgehakt ({recentCheckToast.newProgress}/{recentCheckToast.target}) – möchtest du die Aufgabe nochmal üben?
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRecentCheckToast(null)}
+              className="p-1 rounded-lg text-slate-500 hover:text-slate-200 hover:bg-slate-800/60 transition-colors cursor-pointer shrink-0"
+              aria-label="Hinweis schließen"
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleActivateNextCheckboxFromToast}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-all cursor-pointer shadow-[0_0_12px_rgba(99,102,241,0.3)]"
+            >
+              <RotateCcw size={12} />
+              <span>{recentCheckToast.target + 1}. Checkbox aktivieren</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleUndoFromToast}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-xs font-medium transition-colors cursor-pointer"
+            >
+              <Undo2 size={12} />
+              <span>Rückgängig</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* REPETITION MANAGEMENT MODAL (native <dialog> per Modern Web Guidance) */}
+      <dialog
+        ref={repeatDialogRef}
+        aria-labelledby={repeatDialogTitleId}
+        {...({ closedby: "any" } as React.DialogHTMLAttributes<HTMLDialogElement>)}
+        className="m-auto w-[min(48rem,calc(100vw-2rem))] max-h-[85vh] rounded-3xl border border-slate-800 bg-[#0c1220] text-slate-100 shadow-[0_25px_70px_rgba(0,0,0,0.75)] p-0 overflow-hidden"
+      >
+        <div className="flex flex-col max-h-[85vh]">
+          {/* Header */}
+          <div className="px-6 py-5 border-b border-slate-800/80 flex items-start justify-between gap-4 bg-slate-950/50">
+            <div>
+              <h1 id={repeatDialogTitleId} className="text-lg font-bold text-slate-100 flex items-center gap-2">
+                <Repeat size={18} className="text-indigo-400" />
+                <span>Aufgaben &amp; Wiederholungen verwalten</span>
+              </h1>
+              <p className="text-xs text-slate-400 mt-1">
+                Lege fest, welche Übungsaufgaben, Klausurfragen oder Themen du 2× oder 3× bearbeiten möchtest. Jede Wiederholung erzeugt eine eigene Checkbox.
+              </p>
+            </div>
+            <form method="dialog">
+              <button
+                type="submit"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/70 transition-colors cursor-pointer"
+                aria-label="Dialog schließen"
+              >
+                <X size={18} />
+              </button>
+            </form>
+          </div>
+
+          {/* Bulk actions & filters */}
+          <div className="px-6 py-4 border-b border-slate-800/60 space-y-3 bg-slate-950/30">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mr-1">
+                Schnellauswahl:
+              </span>
+              <button
+                type="button"
+                onClick={() => setBulkTaskTargets("exercise", 2)}
+                className="px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Alle Übungsaufgaben 2×
+              </button>
+              <button
+                type="button"
+                onClick={() => setBulkTaskTargets("exam", 2)}
+                className="px-2.5 py-1.5 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 text-purple-300 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Alle Klausurfragen 2×
+              </button>
+              <button
+                type="button"
+                onClick={() => setBulkTaskTargets("all", 1)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Alle auf 1× zurücksetzen
+              </button>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-3">
+              {/* Category Filter */}
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-950/70 border border-slate-800/80 shrink-0">
+                {(
+                  [
+                    { id: "exercise", label: "Übungen" },
+                    { id: "exam", label: "Klausuren" },
+                    { id: "subtopic", label: "Theorie" },
+                    { id: "all", label: "Alle" },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setRepeatFilter(tab.id)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      repeatFilter === tab.id
+                        ? "bg-indigo-600 text-white"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Search */}
+              <div className="relative flex-1">
+                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+                <input
+                  type="search"
+                  value={repeatSearch}
+                  onChange={(e) => setRepeatSearch(e.target.value)}
+                  placeholder="Nach Aufgabe oder Thema suchen..."
+                  aria-label="Nach Aufgabe oder Thema suchen"
+                  className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500/60"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Task list */}
+          <div className="flex-1 overflow-y-auto px-6 py-4 space-y-5">
+            {(() => {
+              const query = repeatSearch.trim().toLowerCase();
+              const grouped = subject.topics
+                .map((topic) => {
+                  const items: {
+                    key: string;
+                    type: TaskItemType;
+                    typeLabel: string;
+                    name: string;
+                    details: string;
+                  }[] = [];
+
+                  if (repeatFilter === "all" || repeatFilter === "exercise") {
+                    topic.exercises.forEach((ex) =>
+                      items.push({
+                        key: getTaskKey(topic.id, "exercise", ex.name),
+                        type: "exercise",
+                        typeLabel: "Übung",
+                        name: ex.name,
+                        details: ex.details,
+                      })
+                    );
+                  }
+                  if (repeatFilter === "all" || repeatFilter === "exam") {
+                    topic.exams.forEach((exam) =>
+                      items.push({
+                        key: getTaskKey(topic.id, "exam", exam.name),
+                        type: "exam",
+                        typeLabel: "Klausur",
+                        name: exam.name,
+                        details: exam.details,
+                      })
+                    );
+                  }
+                  if (repeatFilter === "all" || repeatFilter === "subtopic") {
+                    topic.subtopics.forEach((sub) =>
+                      items.push({
+                        key: getTaskKey(topic.id, "subtopic", sub.name),
+                        type: "subtopic",
+                        typeLabel: "Theorie",
+                        name: sub.name,
+                        details: sub.details,
+                      })
+                    );
+                  }
+
+                  const filteredItems = query
+                    ? items.filter(
+                        (it) =>
+                          it.name.toLowerCase().includes(query) ||
+                          it.details.toLowerCase().includes(query) ||
+                          topic.name.toLowerCase().includes(query)
+                      )
+                    : items;
+
+                  return { topic, items: filteredItems };
+                })
+                .filter((g) => g.items.length > 0);
+
+              if (grouped.length === 0) {
+                return (
+                  <div className="text-center py-10 text-xs text-slate-500">
+                    Keine passenden Aufgaben gefunden.
+                  </div>
+                );
+              }
+
+              return grouped.map(({ topic, items }) => (
+                <div key={topic.id} className="space-y-2">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center justify-between border-b border-slate-800/80 pb-1.5">
+                    <span className="truncate">{topic.name}</span>
+                    <span className="text-[10px] font-medium text-slate-500 shrink-0 ml-2">
+                      {items.length} {items.length === 1 ? "Aufgabe" : "Aufgaben"}
+                    </span>
+                  </h2>
+                  <div className="space-y-1.5">
+                    {items.map((item) => {
+                      const target = getTaskTarget(item.key);
+                      const progress = getTaskProgress(item.key);
+                      return (
+                        <div
+                          key={item.key}
+                          className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-slate-950/60 border border-slate-800/70"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                                  item.type === "exercise"
+                                    ? "bg-indigo-500/10 border-indigo-500/20 text-indigo-300"
+                                    : item.type === "exam"
+                                    ? "bg-purple-500/10 border-purple-500/20 text-purple-300"
+                                    : "bg-blue-500/10 border-blue-500/20 text-blue-300"
+                                }`}
+                              >
+                                {item.typeLabel}
+                              </span>
+                              <span className="text-xs font-medium text-slate-200 truncate">
+                                {item.name}
+                              </span>
+                              <span className="text-[10px] text-slate-500">
+                                ({progress}/{target})
+                              </span>
+                            </div>
+                            {item.details && (
+                              <p className="text-[10px] text-slate-500 truncate mt-0.5">
+                                {item.details}
+                              </p>
+                            )}
+                          </div>
+
+                          {/* 1x / 2x / 3x Selector */}
+                          <div
+                            className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-900 border border-slate-800 shrink-0"
+                            role="group"
+                            aria-label={`Wiederholungen für ${item.name}`}
+                          >
+                            {([1, 2, 3] as const).map((count) => (
+                              <button
+                                key={count}
+                                type="button"
+                                aria-pressed={target === count}
+                                onClick={() => setTaskTargetCount(item.key, count)}
+                                className={`px-2 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                                  target === count
+                                    ? count === 1
+                                      ? "bg-slate-700 text-slate-100"
+                                      : "bg-indigo-600 text-white shadow-[0_0_10px_rgba(99,102,241,0.35)]"
+                                    : "text-slate-500 hover:text-slate-200"
+                                }`}
+                              >
+                                {count}×
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ));
+            })()}
+          </div>
+
+          {/* Footer */}
+          <div className="px-6 py-4 border-t border-slate-800/80 bg-slate-950/60 flex items-center justify-between gap-4">
+            <span className="text-xs text-slate-400">
+              <strong className="text-indigo-300">{multiRepeatCount}</strong>{" "}
+              {multiRepeatCount === 1 ? "Aufgabe" : "Aufgaben"} auf Mehrfach-Wiederholung
+            </span>
+            <form method="dialog">
+              <button
+                type="submit"
+                autoFocus
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Fertig
+              </button>
+            </form>
+          </div>
+        </div>
+      </dialog>
 
       {/* ANALYSIS PIPELINE */}
       {isAnalyzing && (

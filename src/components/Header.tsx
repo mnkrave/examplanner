@@ -292,7 +292,7 @@ export default function Header() {
                             Löschen
                           </button>
                         ) : (
-                          <span className="text-[9px] text-slate-500">Gemini-2.5-flash</span>
+                          <span className="text-[9px] text-slate-500">Gemini Flash</span>
                         )}
                         
                         <button
@@ -409,7 +409,7 @@ export default function Header() {
                 <form onSubmit={handleSaveApiKey} className="space-y-5">
                   <div>
                     <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
-                      Gemini API-Schlüssel (gemini-3.5-flash)
+                      Gemini API-Schlüssel (Gemini Flash)
                     </label>
                     <div className="relative">
                       <input

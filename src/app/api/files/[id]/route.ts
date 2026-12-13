@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { getServerSession } from "next-auth/next";
 import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/db";
+import { isBlobReference, openStoredBlobStream } from "@/lib/file-storage";
 
 export const dynamic = "force-dynamic";
 
@@ -20,7 +21,7 @@ function buildContentDisposition(fileName: string, inline: boolean): string {
 }
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
@@ -60,22 +61,57 @@ export async function GET(
       return new Response("Datei nicht gefunden", { status: 404 });
     }
 
-    const buffer = Buffer.from(file.base64, "base64");
     const safeInlineMime = INLINE_SAFE_MIME_TYPES[file.mimeType.toLowerCase()];
     const contentType = safeInlineMime || "application/octet-stream";
     const isInline = Boolean(safeInlineMime);
 
+    const baseHeaders: Record<string, string> = {
+      "Content-Type": contentType,
+      "Content-Disposition": buildContentDisposition(file.name, isInline),
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Content-Security-Policy": "default-src 'none'; object-src 'self'; frame-ancestors 'none'",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Cache-Control": "private, max-age=3600",
+    };
+
+    // Private Vercel Blob streaming (with ETag / 304 support)
+    if (isBlobReference(file.base64)) {
+      const ifNoneMatch = req.headers.get("if-none-match") || undefined;
+      const blobResult = await openStoredBlobStream(file.base64, ifNoneMatch);
+
+      if (!blobResult) {
+        return new Response("Datei nicht gefunden", { status: 404 });
+      }
+
+      if (blobResult.statusCode === 304) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            "Cache-Control": "private, max-age=3600",
+            ...(blobResult.blob.etag ? { ETag: blobResult.blob.etag } : {}),
+          },
+        });
+      }
+
+      return new Response(blobResult.stream, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          "Content-Length": blobResult.blob.size.toString(),
+          ...(blobResult.blob.etag ? { ETag: blobResult.blob.etag } : {}),
+        },
+      });
+    }
+
+    // Legacy base64 fallback for files stored directly in PostgreSQL
+    const buffer = Buffer.from(file.base64, "base64");
+
     return new Response(buffer, {
       status: 200,
       headers: {
-        "Content-Type": contentType,
-        "Content-Disposition": buildContentDisposition(file.name, isInline),
+        ...baseHeaders,
         "Content-Length": buffer.length.toString(),
-        "X-Content-Type-Options": "nosniff",
-        "X-Frame-Options": "DENY",
-        "Content-Security-Policy": "default-src 'none'; object-src 'self'; frame-ancestors 'none'",
-        "Cross-Origin-Resource-Policy": "same-origin",
-        "Cache-Control": "private, no-store",
       },
     });
   } catch (error) {

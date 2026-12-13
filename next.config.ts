@@ -9,7 +9,7 @@ const appContentSecurityPolicy = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://*.googleusercontent.com https://lh3.googleusercontent.com https://www.gstatic.com",
   "font-src 'self' data:",
-  "connect-src 'self' https://apis.google.com https://www.googleapis.com https://accounts.google.com",
+  "connect-src 'self' https://apis.google.com https://www.googleapis.com https://accounts.google.com https://vercel.com https://*.vercel-storage.com https://*.blob.vercel-storage.com",
   "frame-src 'self' https://docs.google.com https://drive.google.com https://accounts.google.com",
   "form-action 'self' https://accounts.google.com",
   "object-src 'none'",
@@ -37,6 +37,7 @@ const commonSecurityHeaders = [
 const nextConfig: NextConfig = {
   output: "standalone",
   poweredByHeader: false,
+  serverExternalPackages: ["pdf-parse", "pdfjs-dist", "@napi-rs/canvas"],
   experimental: {
     serverActions: {
       bodySizeLimit: "20mb",

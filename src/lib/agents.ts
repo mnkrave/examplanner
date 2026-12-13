@@ -3,6 +3,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { readStoredFileBuffer } from "@/lib/file-storage";
 
 export interface ExtractedTopic {
   name: string;
@@ -22,8 +23,24 @@ export interface ConsolidatedTopic {
   sources: { fileId: string; fileName: string; fileType: "SLIDES" | "EXERCISES" | "EXAMS"; page?: number | null }[];
 }
 
+export class AiPipelineError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AiPipelineError";
+  }
+}
+
 const ALLOWED_DIFFICULTIES = new Set(["LOW", "MEDIUM", "HIGH"]);
 const ALLOWED_EXAM_TYPES = new Set(["APPLICATION", "ROTE_LEARNING"]);
+
+const MODEL_FALLBACK_CHAIN = [
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+] as const;
+
+const FILE_PROCESSING_CONCURRENCY = 5;
 
 const MIME_TO_EXTENSION: Record<string, string> = {
   "application/pdf": ".pdf",
@@ -106,22 +123,67 @@ const synthesizerSchema = {
   },
 };
 
+function getErrorStatusCode(error: unknown): number | null {
+  if (!error || typeof error !== "object") return null;
+  const errObj = error as { status?: unknown; code?: unknown; message?: unknown };
+  if (typeof errObj.status === "number") return errObj.status;
+  if (typeof errObj.code === "number") return errObj.code;
+  if (typeof errObj.message === "string") {
+    const match = errObj.message.match(/"code"\s*:\s*(\d{3})/);
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
+
+function classifyGeminiError(error: unknown): AiPipelineError {
+  if (error instanceof AiPipelineError) return error;
+
+  const status = getErrorStatusCode(error);
+  const rawMsg = error instanceof Error ? error.message : String(error);
+  const upper = rawMsg.toUpperCase();
+
+  if (status === 401 || status === 403 || upper.includes("API_KEY_INVALID") || upper.includes("PERMISSION_DENIED")) {
+    return new AiPipelineError(
+      "Dein Gemini API-Key wurde von Google abgelehnt (401/403). Bitte prüfe den Schlüssel in den Einstellungen."
+    );
+  }
+  if (status === 429 || upper.includes("RESOURCE_EXHAUSTED") || upper.includes("QUOTA")) {
+    return new AiPipelineError(
+      "Dein Gemini API-Limit (Quota / Rate-Limit) wurde erreicht (429). Bitte warte kurz oder prüfe dein Kontingent in Google AI Studio."
+    );
+  }
+  if (status === 503 || status === 500 || upper.includes("UNAVAILABLE") || upper.includes("HIGH DEMAND") || upper.includes("OVERLOADED")) {
+    return new AiPipelineError(
+      "Google Gemini ist aktuell stark ausgelastet (503). Alle Fallback-Modelle waren vorübergehend nicht erreichbar – bitte versuche es in 1–2 Minuten erneut."
+    );
+  }
+  if (status === 400 && (upper.includes("TOKEN") || upper.includes("TOO LARGE") || upper.includes("CONTEXT"))) {
+    return new AiPipelineError(
+      "Die hochgeladenen Dokumente überschreiten das Kontextlimit des Modells. Bitte entferne doppelte oder sehr große PDFs und versuche es erneut."
+    );
+  }
+
+  return new AiPipelineError(
+    "Fehler bei der AI-Analyse. Bitte überprüfe deinen API-Key bzw. deine API-Quota oder versuche es später erneut."
+  );
+}
+
 /**
- * Processes a database file: extracts text if possible, otherwise uploads to Gemini Files API
+ * Processes a stored file (Vercel Blob or legacy base64): extracts text locally if possible,
+ * otherwise uploads to Gemini Files API via a private temp directory.
  */
 async function processFile(
   file: { id: string; name: string; mimeType: string; base64: string; type: "SLIDES" | "EXERCISES" | "EXAMS" },
   uploadedFilesToCleanup: string[],
   ai: GoogleGenAI
 ): Promise<unknown[]> {
-  const buffer = Buffer.from(file.base64, "base64");
+  const buffer = await readStoredFileBuffer(file.base64);
   let extractedText = "";
   let isTextRich = false;
 
   // 1. Attempt local text extraction
   try {
     if (file.mimeType === "application/pdf") {
-      // Polyfill DOMMatrix for Node.js environments to prevent pdf-parse failures
       if (typeof global !== "undefined" && !(global as unknown as Record<string, unknown>).DOMMatrix) {
         (global as unknown as Record<string, unknown>).DOMMatrix = class DOMMatrix {
           constructor() {}
@@ -131,14 +193,20 @@ async function processFile(
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { PDFParse } = require("pdf-parse");
       const parser = new PDFParse({ data: buffer });
-      const result = await parser.getText();
-      if (result && result.pages) {
-        extractedText = result.pages
-          .map((p: { num: number; text: string }) => `--- PAGE ${p.num} ---\n${p.text}`)
-          .join("\n\n");
+      try {
+        const result = await parser.getText();
+        if (result && result.pages) {
+          extractedText = result.pages
+            .map((p: { num: number; text: string }) => `--- PAGE ${p.num} ---\n${p.text}`)
+            .join("\n\n");
 
-        if (extractedText.trim().length > 150) {
-          isTextRich = true;
+          if (extractedText.trim().length > 100) {
+            isTextRich = true;
+          }
+        }
+      } finally {
+        if (typeof parser.destroy === "function") {
+          await parser.destroy().catch(() => {});
         }
       }
     } else if (file.mimeType.startsWith("text/")) {
@@ -294,6 +362,52 @@ function sanitizeConsolidatedTopics(
     });
 }
 
+async function generateWithRetryAndFallback(
+  ai: GoogleGenAI,
+  contents: unknown[],
+  systemInstruction: string
+) {
+  let lastError: unknown = null;
+
+  for (const modelName of MODEL_FALLBACK_CHAIN) {
+    // Allow 1 quick retry on the primary model for transient 503 spikes before falling back
+    const maxAttempts = modelName === MODEL_FALLBACK_CHAIN[0] ? 2 : 1;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        console.log(`[AI Pipeline] Sending unified analysis request to model ${modelName} (attempt ${attempt})...`);
+        const response = await ai.models.generateContent({
+          model: modelName,
+          contents: contents as Parameters<typeof ai.models.generateContent>[0]["contents"],
+          config: {
+            systemInstruction,
+            responseMimeType: "application/json",
+            responseSchema: synthesizerSchema,
+          },
+        });
+        console.log(`[AI Pipeline] Model ${modelName} responded successfully.`);
+        return response;
+      } catch (err) {
+        lastError = err;
+        const status = getErrorStatusCode(err);
+        console.warn(`[AI Pipeline] Model ${modelName} failed (status=${status ?? "unknown"}, attempt=${attempt}):`, err);
+
+        // Immediately abort on auth/invalid key or bad request (retrying won't help)
+        if (status === 401 || status === 403 || status === 400) {
+          throw err;
+        }
+
+        // Brief backoff before retrying same model on 503/500
+        if (attempt < maxAttempts && (status === 503 || status === 500)) {
+          await new Promise((resolve) => setTimeout(resolve, 2500));
+        }
+      }
+    }
+  }
+
+  throw lastError;
+}
+
 /**
  * Runs the single-request AI pipeline on the subject's files.
  */
@@ -304,15 +418,13 @@ export async function runMultiAgentAnalysis(
   resolvedApiKey?: string | null
 ): Promise<ConsolidatedTopic[]> {
   if (!resolvedApiKey) {
-    throw new Error(
+    throw new AiPipelineError(
       "Bitte hinterlege deinen eigenen Gemini API-Key in den Profileinstellungen, um die AI-Analyse auszuführen."
     );
   }
   const ai = new GoogleGenAI({ apiKey: resolvedApiKey });
 
-  const modelName = "gemini-3.5-flash";
   const uploadedFilesToCleanup: string[] = [];
-  const contents: unknown[] = [];
 
   // Group all files with their types
   const allFiles = [
@@ -330,12 +442,21 @@ export async function runMultiAgentAnalysis(
   );
 
   try {
-    // 1. Process files (extract text or upload via Files API)
+    // 1. Process files with bounded concurrency (extract text locally or fall back to Files API)
     console.log(`[AI Pipeline] Starting file parsing/processing for ${allFiles.length} files...`);
-    for (const file of allFiles) {
-      const parts = await processFile(file, uploadedFilesToCleanup, ai);
-      contents.push(...parts);
-    }
+    const resultsByIndex: unknown[][] = new Array(allFiles.length);
+    let nextIndex = 0;
+
+    const worker = async () => {
+      while (nextIndex < allFiles.length) {
+        const idx = nextIndex++;
+        resultsByIndex[idx] = await processFile(allFiles[idx], uploadedFilesToCleanup, ai);
+      }
+    };
+
+    const workerCount = Math.min(FILE_PROCESSING_CONCURRENCY, allFiles.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    const contents = resultsByIndex.flat();
 
     // 2. Build dedicated system instruction separated from untrusted document payloads
     const fileIdMappings = allFiles.map((f) => ({
@@ -364,16 +485,7 @@ ${JSON.stringify(fileIdMappings, null, 2)}
 Gib das Ergebnis ausschließlich als valides JSON-Array zurück, das der geforderten Schema-Struktur entspricht.
 `;
 
-    console.log(`[AI Pipeline] Sending unified analysis request to model ${modelName}...`);
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: contents as Parameters<typeof ai.models.generateContent>[0]["contents"],
-      config: {
-        systemInstruction,
-        responseMimeType: "application/json",
-        responseSchema: synthesizerSchema,
-      },
-    });
+    const response = await generateWithRetryAndFallback(ai, contents, systemInstruction);
 
     if (response.text) {
       console.log(`[AI Pipeline] Analysis successful! Extracted topics.`);
@@ -381,32 +493,31 @@ Gib das Ergebnis ausschließlich als valides JSON-Array zurück, das der geforde
       const sanitizedTopics = sanitizeConsolidatedTopics(rawParsed, fileLookup);
 
       if (sanitizedTopics.length === 0) {
-        throw new Error(
+        throw new AiPipelineError(
           "Das AI-Modell hat 0 Themen zurückgegeben. Bitte lade aussagekräftigere Dateien hoch."
         );
       }
 
       return sanitizedTopics;
     } else {
-      throw new Error("Keine Antwort vom AI-Modell erhalten.");
+      throw new AiPipelineError("Keine Antwort vom AI-Modell erhalten.");
     }
   } catch (error) {
     console.error("[AI Pipeline] Error in AI pipeline execution:", error);
-    throw new Error(
-      "Fehler bei der AI-Analyse. Bitte überprüfe deinen API-Key bzw. deine API-Quota oder versuche es später erneut."
-    );
+    throw classifyGeminiError(error);
   } finally {
-    // 3. Cleanup files from Gemini Files API
+    // 3. Cleanup files from Gemini Files API in parallel
     if (uploadedFilesToCleanup.length > 0) {
       console.log(`[AI Pipeline] Cleaning up ${uploadedFilesToCleanup.length} files from Gemini Files API...`);
-      for (const fileName of uploadedFilesToCleanup) {
-        try {
-          await ai.files.delete({ name: fileName });
-          console.log(`[AI Pipeline] Cleaned up Gemini file: ${fileName}`);
-        } catch (cleanupError) {
-          console.error(`[AI Pipeline] Failed to delete Gemini file ${fileName}:`, cleanupError);
-        }
-      }
+      await Promise.allSettled(
+        uploadedFilesToCleanup.map(async (fileName) => {
+          try {
+            await ai.files.delete({ name: fileName });
+          } catch (cleanupError) {
+            console.error(`[AI Pipeline] Failed to delete Gemini file ${fileName}:`, cleanupError);
+          }
+        })
+      );
     }
   }
 }

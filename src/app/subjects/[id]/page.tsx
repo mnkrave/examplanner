@@ -7,6 +7,7 @@ import Header from "@/components/Header";
 import { notFound } from "next/navigation";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 interface SubjectPageProps {
   params: Promise<{ id: string }>;
